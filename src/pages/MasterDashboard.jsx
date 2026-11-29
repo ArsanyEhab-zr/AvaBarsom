@@ -11,7 +11,7 @@ import { db } from '../db/database';
 import { doc, getDoc, onSnapshot, setDoc, writeBatch, collectionGroup, getDocs, collection, deleteDoc } from 'firebase/firestore';
 import { encryptData, decryptData } from '../encryption';
 import { firestore } from '../db/firebase';
-import { ArrowRight, ShieldAlert, Users, Search, Phone, Crown, Layers, MessageCircle, UserCircle, Key, AlertTriangle, CheckCircle, RefreshCw, Trash2, Target, CheckSquare, Plus, Edit3, ArrowLeftRight, ChevronDown, FileText, Printer, Trophy, BookOpen, Award, Bell, Clock, Home as HomeIcon, User, Upload, Download, X, LayoutDashboard } from 'lucide-react';
+import { ArrowRight, ShieldAlert, Users, Search, Phone, Crown, Layers, MessageCircle, MessageSquare, UserCircle, Key, AlertTriangle, CheckCircle, RefreshCw, Trash2, Target, CheckSquare, Plus, Edit3, ArrowLeftRight, ChevronDown, FileText, Printer, Trophy, BookOpen, Award, Bell, Clock, Home as HomeIcon, User, Upload, Download, X, LayoutDashboard, SlidersHorizontal, RotateCcw, Calendar, PhoneOff, MapPin } from 'lucide-react';
 import ExcelExporter from '../components/ExcelExporter';
 import useAutoSync from '../hooks/useAutoSync';
 import { TENANT_CONFIG,
@@ -32,6 +32,13 @@ import ScopedNotificationCenter from '../components/ScopedNotificationCenter';
 import { useSmartNavigation } from '../hooks/useSmartNavigation';
 import { DEFAULT_CHURCH_LOGO_PATH, resolveOsraLogoUrl } from '../utils/realChurchStructure';
 import { buildServantApprovalWhatsAppUrl } from '../utils/whatsappHelper';
+import {
+    ARABIC_MONTH_OPTIONS,
+    extractBirthMonthNumber,
+    matchesMultiTokenSearch,
+    buildChildSearchFields,
+    buildServantSearchFields
+} from '../utils/arabicSearch';
 
 export default function MasterDashboard() {
     const { goBack } = useSmartNavigation();
@@ -83,6 +90,11 @@ export default function MasterDashboard() {
     const [selectedOsraKey, setSelectedOsraKey] = useState(sessionStorage.getItem('master_osraKey') || null);
     const [searchTerm, setSearchTerm] = useState(sessionStorage.getItem('master_search') || '');
     const [genderFilter, setGenderFilter] = useState(sessionStorage.getItem('master_gender') || 'ALL');
+    const [serviceFilter, setServiceFilter] = useState('ALL');
+    const [classFilter, setClassFilter] = useState('ALL');
+    const [quickStatusFilter, setQuickStatusFilter] = useState('ALL'); // 'ALL' | 'PRESENT_WEEK' | 'ABSENT_WEEK' | 'NO_PHONE'
+    const [birthMonthFilter, setBirthMonthFilter] = useState('ALL'); // 'ALL' | '1'..'12'
+    const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
     const [showWhoAttendedList, setShowWhoAttendedList] = useState(false);
 
     // المتغير الجديد للتبديل بين الأطفال والخدام
@@ -389,56 +401,177 @@ export default function MasterDashboard() {
         ? { name: (isSuperAdmin || isPriest) ? 'كل الكنيسة (جميع المخدومين)' : TENANT_CONFIG.MASTER_VIEW_NAME, logo: '' }
         : allowedOsras.find(o => o.syncKey === selectedOsraKey);
 
-    // الفلترة الذكية للأطفال (مغلفة بـ useMemo)
-    const osraChildren = useMemo(() => {
-        if (!children) return [];
-        return children.filter(child => {
-            if (selectedOsraKey !== 'ALL_CHURCH' && child.syncKey !== selectedOsraKey) return false;
-            if (selectedOsraKey === 'ALL_CHURCH') {
-                const isChildInScope = allowedOsras.some(o => o.syncKey === child.syncKey);
-                if (!isChildInScope) return false;
+    // Lookup map from syncKey -> { name, serviceName, syncKey } across configured services
+    const osraMetaByKey = useMemo(() => {
+        const map = new Map();
+        const serviceNameByKey = new Map();
+        for (const svc of (appSettings?.services || [])) {
+            for (const o of (svc?.osras || [])) {
+                if (o?.syncKey) serviceNameByKey.set(String(o.syncKey).trim(), svc.name || '');
             }
+        }
+        for (const o of allowedOsras) {
+            if (!o?.syncKey) continue;
+            const k = String(o.syncKey).trim();
+            map.set(k, {
+                syncKey: k,
+                name: o.name || k,
+                serviceName: o.serviceName || serviceNameByKey.get(k) || ''
+            });
+        }
+        return map;
+    }, [allowedOsras, appSettings?.services]);
+
+    const availableServicesList = useMemo(() => {
+        const seen = new Set();
+        const list = [];
+        for (const o of allowedOsras) {
+            const svcName = osraMetaByKey.get(String(o.syncKey || '').trim())?.serviceName || '';
+            if (svcName && !seen.has(svcName)) {
+                seen.add(svcName);
+                list.push(svcName);
+            }
+        }
+        return list;
+    }, [allowedOsras, osraMetaByKey]);
+
+    const classesForSelectedService = useMemo(() => {
+        if (serviceFilter === 'ALL') return allowedOsras;
+        return allowedOsras.filter(
+            (o) => (osraMetaByKey.get(String(o.syncKey || '').trim())?.serviceName || '') === serviceFilter
+        );
+    }, [allowedOsras, osraMetaByKey, serviceFilter]);
+
+    useEffect(() => {
+        if (classFilter !== 'ALL' && !classesForSelectedService.some((o) => o.syncKey === classFilter)) {
+            setClassFilter('ALL');
+        }
+    }, [classFilter, classesForSelectedService]);
+
+    const allowedKeySet = useMemo(
+        () => new Set(allowedOsras.map((o) => o.syncKey).filter(Boolean)),
+        [allowedOsras]
+    );
+
+    const activeFilterCount = useMemo(() => {
+        let count = 0;
+        if (viewMode === 'KIDS' && genderFilter !== 'ALL') count += 1;
+        if (selectedOsraKey === 'ALL_CHURCH' && serviceFilter !== 'ALL') count += 1;
+        if (selectedOsraKey === 'ALL_CHURCH' && classFilter !== 'ALL') count += 1;
+        if (quickStatusFilter !== 'ALL') {
+            if (viewMode === 'KIDS' || quickStatusFilter === 'NO_PHONE') count += 1;
+        }
+        if (viewMode === 'KIDS' && birthMonthFilter !== 'ALL') count += 1;
+        return count;
+    }, [viewMode, genderFilter, selectedOsraKey, serviceFilter, classFilter, quickStatusFilter, birthMonthFilter]);
+
+    const hasAnySearchOrFilter = Boolean(searchTerm.trim()) || activeFilterCount > 0;
+
+    const handleResetAllFilters = () => {
+        setSearchTerm('');
+        setGenderFilter('ALL');
+        setServiceFilter('ALL');
+        setClassFilter('ALL');
+        setQuickStatusFilter('ALL');
+        setBirthMonthFilter('ALL');
+    };
+
+    // Base scoped children (before search & filters) for accurate "عرض X من Y"
+    const scopedChildrenBase = useMemo(() => {
+        if (!children) return [];
+        return children.filter((child) => {
+            if (selectedOsraKey !== 'ALL_CHURCH') return child.syncKey === selectedOsraKey;
+            return allowedKeySet.has(child.syncKey);
+        });
+    }, [children, selectedOsraKey, allowedKeySet]);
+
+    // الفلترة والبحث العربي الذكي للأطفال (متعدد الكلمات + تطبيع الأحرف والأرقام + فلاتر متقدمة)
+    const osraChildren = useMemo(() => {
+        const presentSet = selectedClassAttendance?.servicePresentIds;
+        const absentSet = selectedClassAttendance?.explicitAbsentServiceIds;
+        const targetBirthMonth = birthMonthFilter !== 'ALL' ? Number(birthMonthFilter) : null;
+
+        return scopedChildrenBase.filter((child) => {
+            const meta = osraMetaByKey.get(String(child.syncKey || '').trim()) || { name: child.className || child.syncKey || '', serviceName: '' };
+
+            if (selectedOsraKey === 'ALL_CHURCH') {
+                if (serviceFilter !== 'ALL' && meta.serviceName !== serviceFilter) return false;
+                if (classFilter !== 'ALL' && child.syncKey !== classFilter) return false;
+            }
+
             const genderTxt = String(child.gender || '').trim();
             const isGirl = ['بنت', 'أنثى', 'انثى', 'انثي', 'فتاة'].includes(genderTxt);
             if (genderFilter === 'BOYS' && isGirl) return false;
             if (genderFilter === 'GIRLS' && !isGirl) return false;
-            if (searchTerm) {
-                const term = searchTerm.toLowerCase();
-                return child.name?.toLowerCase().includes(term) || child.phone?.includes(term) || child.motherPhone?.includes(term) || child.fatherPhone?.includes(term) || child.childPhone?.includes(term);
+
+            const cid = String(child.id).trim();
+            if (quickStatusFilter === 'PRESENT_WEEK' && !presentSet?.has(cid)) return false;
+            if (quickStatusFilter === 'ABSENT_WEEK' && !absentSet?.has(cid)) return false;
+            if (quickStatusFilter === 'NO_PHONE' && String(getBestPhone(child) || '').replace(/\D/g, '').length > 0) return false;
+
+            if (targetBirthMonth !== null) {
+                if (extractBirthMonthNumber(child.birthDate) !== targetBirthMonth) return false;
+            }
+
+            if (searchTerm.trim()) {
+                return matchesMultiTokenSearch(searchTerm, buildChildSearchFields(child, meta));
             }
             return true;
         });
-    }, [children, selectedOsraKey, allowedOsras, genderFilter, searchTerm]);
+    }, [
+        scopedChildrenBase,
+        selectedOsraKey,
+        osraMetaByKey,
+        serviceFilter,
+        classFilter,
+        genderFilter,
+        quickStatusFilter,
+        birthMonthFilter,
+        selectedClassAttendance,
+        searchTerm
+    ]);
 
-    // الفلترة الذكية للخدام (الميزة الجديدة لأبونا)
-    const osraServants = useMemo(() => {
+    // Base scoped servants (before search & filters)
+    const scopedServantsBase = useMemo(() => {
         let list = appSettings.servants || [];
-
-        // 1. فلترة بالصلاحيات (الأمين بيشوف خدام أسرته بس)
         if (!isSuperAdmin && !isPriest) {
-            const allowedKeys = allowedOsras.map(o => o.syncKey);
-            list = list.filter(s => allowedKeys.includes(s.syncKey));
+            list = list.filter((s) => allowedKeySet.has(s.syncKey));
         }
-
-        // 2. فلترة بالأسرة المحددة
         if (selectedOsraKey && selectedOsraKey !== 'ALL_CHURCH') {
-            list = list.filter(s => s.syncKey === selectedOsraKey);
+            list = list.filter((s) => s.syncKey === selectedOsraKey);
         }
-
-        // 3. فلترة بالبحث
-        if (searchTerm) {
-            const term = searchTerm.toLowerCase();
-            list = list.filter(s => s.name?.toLowerCase().includes(term) || s.phone?.includes(term));
-        }
-
         return list;
-    }, [appSettings.servants, isSuperAdmin, isPriest, allowedOsras, selectedOsraKey, searchTerm]);
+    }, [appSettings.servants, isSuperAdmin, isPriest, allowedKeySet, selectedOsraKey]);
+
+    // الفلترة والبحث العربي الذكي للخدام
+    const osraServants = useMemo(() => {
+        return scopedServantsBase.filter((servant) => {
+            const meta = osraMetaByKey.get(String(servant.syncKey || '').trim()) || {
+                name: servant.assignedOsra || servant.osraName || servant.syncKey || '',
+                serviceName: ''
+            };
+
+            if (selectedOsraKey === 'ALL_CHURCH') {
+                if (serviceFilter !== 'ALL' && meta.serviceName !== serviceFilter) return false;
+                if (classFilter !== 'ALL' && servant.syncKey !== classFilter) return false;
+            }
+
+            if (quickStatusFilter === 'NO_PHONE' && String(servant.phone || '').replace(/\D/g, '').length > 0) {
+                return false;
+            }
+
+            if (searchTerm.trim()) {
+                return matchesMultiTokenSearch(searchTerm, buildServantSearchFields(servant, meta));
+            }
+            return true;
+        });
+    }, [scopedServantsBase, selectedOsraKey, osraMetaByKey, serviceFilter, classFilter, quickStatusFilter, searchTerm]);
 
     const handleGoBack = () => {
         if (selectedOsraKey) {
             setSelectedOsraKey(null);
-            setSearchTerm('');
-            setGenderFilter('ALL');
+            handleResetAllFilters();
+            setShowAdvancedFilters(false);
             setViewMode('KIDS');
         } else {
             goBack('/');
@@ -988,25 +1121,178 @@ export default function MasterDashboard() {
                             </div>
                         )}
 
-                        <div className="relative">
-                            <Search className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} />
-                            <input
-                                type="text"
-                                placeholder={`ابحث بالاسم أو التليفون في ${viewMode === 'KIDS' ? 'المخدومين' : 'الخدام'}...`}
-                                value={searchTerm}
-                                onChange={(e) => setSearchTerm(e.target.value)}
-                                className="w-full pl-4 pr-12 py-4 rounded-2xl bg-white border border-slate-200 shadow-sm font-bold text-sm focus:ring-2 focus:ring-amber-500 outline-none"
-                            />
-                        </div>
+                        {/* شريط البحث العربي الذكي والفلاتر المتقدمة لأبونا */}
+                        <div className="coptic-card rounded-3xl border border-[#DFC48F] p-3.5 sm:p-4 space-y-3 shadow-sm">
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                                <div className="relative flex-1 min-w-0">
+                                    <Search className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#8C621E]" size={19} />
+                                    <input
+                                        type="text"
+                                        placeholder={viewMode === 'KIDS'
+                                            ? 'ابحث بالاسم، رقم التليفون، الكود، الفصل، العنوان أو الملاحظات...'
+                                            : 'ابحث باسم الخادم، التليفون، الصلاحية، أو الأسرة...'}
+                                        value={searchTerm}
+                                        onChange={(e) => setSearchTerm(e.target.value)}
+                                        className="w-full min-h-[46px] pl-10 pr-11 py-2.5 rounded-2xl bg-[#FFFDF8] border border-[#DFC48F] font-bold text-sm text-[#1B2A59] placeholder:text-[#8C7D68] focus:ring-2 focus:ring-[#C8942E] focus:border-[#C8942E] outline-none transition-all"
+                                    />
+                                    {searchTerm && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setSearchTerm('')}
+                                            aria-label="مسح نص البحث"
+                                            className="absolute left-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
+                                        >
+                                            <X size={14} />
+                                        </button>
+                                    )}
+                                </div>
 
-                        {/* الفلتر بيظهر للأطفال بس */}
-                        {viewMode === 'KIDS' && (
-                            <div className="flex gap-2 bg-slate-200/50 p-1 rounded-2xl mb-4">
-                                <button onClick={() => setGenderFilter('ALL')} className={`flex-1 py-2.5 text-xs font-black rounded-xl transition-all ${genderFilter === 'ALL' ? 'bg-white text-slate-800 shadow-sm border border-slate-200' : 'text-slate-500 hover:bg-slate-200'}`}>الكل</button>
-                                <button onClick={() => setGenderFilter('BOYS')} className={`flex-1 py-2.5 text-xs font-black rounded-xl transition-all ${genderFilter === 'BOYS' ? 'bg-blue-500 text-white shadow-sm shadow-blue-500/30' : 'text-slate-500 hover:bg-slate-200'}`}>ولاد</button>
-                                <button onClick={() => setGenderFilter('GIRLS')} className={`flex-1 py-2.5 text-xs font-black rounded-xl transition-all ${genderFilter === 'GIRLS' ? 'bg-pink-500 text-white shadow-sm shadow-pink-500/30' : 'text-slate-500 hover:bg-slate-200'}`}>بنات</button>
+                                <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                                    <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#FAF3E3] border border-[#DFC48F] text-xs font-black text-[#1B2A59] tabular-nums">
+                                        <Users size={13} className="text-[#8C621E]" />
+                                        <span>
+                                            عرض {viewMode === 'KIDS' ? osraChildren.length : osraServants.length} من {viewMode === 'KIDS' ? scopedChildrenBase.length : scopedServantsBase.length}
+                                        </span>
+                                    </span>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowAdvancedFilters((prev) => !prev)}
+                                        aria-expanded={showAdvancedFilters}
+                                        className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black border transition-all cursor-pointer ${
+                                            showAdvancedFilters || activeFilterCount > 0
+                                                ? 'bg-[#1B2A59] text-amber-200 border-[#C8942E] shadow-xs'
+                                                : 'bg-white text-[#1B2A59] border-[#DFC48F] hover:bg-[#FAF3E3]'
+                                        }`}
+                                    >
+                                        <SlidersHorizontal size={14} />
+                                        <span>فلاتر متقدمة</span>
+                                        {activeFilterCount > 0 && (
+                                            <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-[#1B2A59] text-[10px] font-black inline-flex items-center justify-center tabular-nums">
+                                                {activeFilterCount}
+                                            </span>
+                                        )}
+                                    </button>
+
+                                    {hasAnySearchOrFilter && (
+                                        <button
+                                            type="button"
+                                            onClick={handleResetAllFilters}
+                                            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-black transition-colors cursor-pointer"
+                                            title="مسح البحث وجميع الفلاتر"
+                                        >
+                                            <RotateCcw size={13} />
+                                            <span className="hidden sm:inline">مسح الفلاتر</span>
+                                        </button>
+                                    )}
+                                </div>
                             </div>
-                        )}
+
+                            {/* شريط النوع السريع للمخدومين */}
+                            {viewMode === 'KIDS' && (
+                                <div className="flex gap-2 bg-[#F5EBD6]/70 p-1 rounded-2xl border border-[#E7D4AF]">
+                                    <button type="button" onClick={() => setGenderFilter('ALL')} className={`flex-1 py-2 text-xs font-black rounded-xl transition-all cursor-pointer ${genderFilter === 'ALL' ? 'bg-[#1B2A59] text-amber-200 shadow-xs' : 'text-[#5C4520] hover:bg-white/70'}`}>الكل</button>
+                                    <button type="button" onClick={() => setGenderFilter('BOYS')} className={`flex-1 py-2 text-xs font-black rounded-xl transition-all cursor-pointer ${genderFilter === 'BOYS' ? 'bg-blue-600 text-white shadow-xs' : 'text-[#5C4520] hover:bg-white/70'}`}>ولاد</button>
+                                    <button type="button" onClick={() => setGenderFilter('GIRLS')} className={`flex-1 py-2 text-xs font-black rounded-xl transition-all cursor-pointer ${genderFilter === 'GIRLS' ? 'bg-pink-600 text-white shadow-xs' : 'text-[#5C4520] hover:bg-white/70'}`}>بنات</button>
+                                </div>
+                            )}
+
+                            {/* لوحة الفلاتر المتقدمة القابلة للطي */}
+                            {showAdvancedFilters && (
+                                <div className="pt-3 border-t border-[#E7D4AF] space-y-3 animate-in fade-in duration-200">
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                        {selectedOsraKey === 'ALL_CHURCH' && (
+                                            <>
+                                                <div>
+                                                    <label className="block text-[11px] font-black text-[#6E5329] mb-1">الخدمة / المرحلة</label>
+                                                    <select
+                                                        value={serviceFilter}
+                                                        onChange={(e) => setServiceFilter(e.target.value)}
+                                                        className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white border border-[#DFC48F] text-xs font-black text-[#1B2A59] outline-none focus:ring-2 focus:ring-[#C8942E] cursor-pointer"
+                                                    >
+                                                        <option value="ALL">كل الخدمات</option>
+                                                        {availableServicesList.map((svcName) => (
+                                                            <option key={svcName} value={svcName}>{svcName}</option>
+                                                        ))}
+                                                    </select>
+                                                </div>
+
+                                                <div>
+                                                    <label className="block text-[11px] font-black text-[#6E5329] mb-1">الفصل / الأسرة</label>
+                                                    <select
+                                                        value={classFilter}
+                                                        onChange={(e) => setClassFilter(e.target.value)}
+                                                        className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white border border-[#DFC48F] text-xs font-black text-[#1B2A59] outline-none focus:ring-2 focus:ring-[#C8942E] cursor-pointer"
+                                                    >
+                                                        <option value="ALL">كل الفصول ({classesForSelectedService.length})</option>
+                                                        {classesForSelectedService.map((o) => (
+                                                            <option key={o.syncKey} value={o.syncKey}>{o.name}</option>
+                                                        ))}
+                                                    </select>
+                                                </div>
+                                            </>
+                                        )}
+
+                                        {viewMode === 'KIDS' && (
+                                            <div>
+                                                <label className="flex items-center gap-1 text-[11px] font-black text-[#6E5329] mb-1">
+                                                    <Calendar size={12} className="text-[#8C621E]" /> شهر الميلاد
+                                                </label>
+                                                <select
+                                                    value={birthMonthFilter}
+                                                    onChange={(e) => setBirthMonthFilter(e.target.value)}
+                                                    className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white border border-[#DFC48F] text-xs font-black text-[#1B2A59] outline-none focus:ring-2 focus:ring-[#C8942E] cursor-pointer"
+                                                >
+                                                    <option value="ALL">كل الشهور</option>
+                                                    {ARABIC_MONTH_OPTIONS.map((m) => (
+                                                        <option key={m.value} value={String(m.value)}>{m.label} ({m.value})</option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    {/* شرائح الحالة السريعة */}
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {(viewMode === 'KIDS'
+                                            ? [
+                                                { id: 'ALL', label: 'كل الحالات', activeCls: 'bg-[#1B2A59] text-amber-200 border-[#1B2A59]' },
+                                                { id: 'PRESENT_WEEK', label: 'حضر هذا الأسبوع', activeCls: 'bg-emerald-600 text-white border-emerald-700' },
+                                                { id: 'ABSENT_WEEK', label: 'غاب هذا الأسبوع', activeCls: 'bg-rose-600 text-white border-rose-700' },
+                                                { id: 'NO_PHONE', label: 'بدون رقم تليفون', activeCls: 'bg-amber-500 text-[#1B2A59] border-amber-600' },
+                                            ]
+                                            : [
+                                                { id: 'ALL', label: 'كل الخدام', activeCls: 'bg-[#1B2A59] text-amber-200 border-[#1B2A59]' },
+                                                { id: 'NO_PHONE', label: 'بدون رقم تليفون', activeCls: 'bg-amber-500 text-[#1B2A59] border-amber-600' },
+                                            ]
+                                        ).map((chip) => (
+                                            <button
+                                                key={chip.id}
+                                                type="button"
+                                                onClick={() => setQuickStatusFilter(chip.id)}
+                                                className={`px-3 py-1.5 rounded-xl text-xs font-black border transition-all cursor-pointer ${
+                                                    quickStatusFilter === chip.id
+                                                        ? chip.activeCls
+                                                        : 'bg-white text-[#5C4520] border-[#DFC48F] hover:bg-[#FAF3E3]'
+                                                }`}
+                                            >
+                                                {chip.label}
+                                            </button>
+                                        ))}
+
+                                        {hasAnySearchOrFilter && (
+                                            <button
+                                                type="button"
+                                                onClick={handleResetAllFilters}
+                                                className="mr-auto inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-black transition-colors cursor-pointer"
+                                            >
+                                                <RotateCcw size={12} /> مسح الفلاتر
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
 
                         {/* أزرار الانتقال المباشر لتقارير ومتابعة الخدام */}
                         {viewMode === 'SERVANTS' && (
@@ -1028,136 +1314,258 @@ export default function MasterDashboard() {
                             </div>
                         )}
 
-                        <div className="space-y-3 pt-2">
+                        <div className="space-y-3 pt-1">
                             {/* عرض الخدام */}
                             {viewMode === 'SERVANTS' ? (
                                 osraServants.length === 0 ? (
-                                    <div className="text-center py-10 bg-white rounded-[2.5rem] border border-dashed border-slate-300">
-                                        <UserCircle className="text-amber-300 mx-auto mb-3" size={40} />
-                                        <p className="text-slate-500 font-bold text-sm">لا يوجد خدام يطابقون البحث.</p>
+                                    <div className="text-center py-10 px-4 bg-white rounded-[2rem] border border-dashed border-[#DFC48F] space-y-3">
+                                        <UserCircle className="text-amber-400 mx-auto" size={42} />
+                                        <p className="text-[#1B2A59] font-black text-sm">لا توجد نتائج مطابقة في قائمة الخدام</p>
+                                        {hasAnySearchOrFilter && (
+                                            <button
+                                                type="button"
+                                                onClick={handleResetAllFilters}
+                                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-amber-200 text-xs font-black transition-colors cursor-pointer"
+                                            >
+                                                <RotateCcw size={14} /> مسح البحث والفلاتر
+                                            </button>
+                                        )}
                                     </div>
                                 ) : (
-                                    osraServants.map(servant => (
-                                        <div
-                                            key={servant.id}
-                                            onClick={() => setSelectedServantForProfile(servant)}
-                                            className="bg-white p-4 rounded-2xl shadow-sm border border-amber-100 flex flex-col md:flex-row md:items-center justify-between gap-4 relative overflow-hidden group hover:shadow-md hover:border-amber-300 transition-all cursor-pointer"
-                                            title="اضغط لعرض الملف الشخصي وإحصائيات الخادم"
-                                        >
-                                            <div className="absolute top-0 right-0 w-1.5 h-full bg-amber-400 group-hover:bg-amber-500 transition-colors"></div>
+                                    osraServants.map((servant) => {
+                                        const sMeta = osraMetaByKey.get(String(servant.syncKey || '').trim());
+                                        const sClassLabel = sMeta?.name || servant.assignedOsra || servant.osraName || servant.syncKey || 'غير محدد';
+                                        const sPhone = String(servant.phone || '').trim();
+                                        return (
+                                            <div
+                                                key={servant.id || servant.phone || servant.name}
+                                                onClick={() => setSelectedServantForProfile(servant)}
+                                                className="bg-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-amber-100 flex flex-col md:flex-row md:items-center justify-between gap-3.5 relative overflow-hidden group hover:shadow-md hover:border-amber-300 transition-all cursor-pointer"
+                                                title="اضغط لعرض الملف الشخصي وإحصائيات الخادم"
+                                            >
+                                                <div className="absolute top-0 right-0 w-1.5 h-full bg-amber-400 group-hover:bg-amber-500 transition-colors"></div>
 
-                                            <div className="flex items-center gap-3 pr-2">
-                                                <div className="w-12 h-12 rounded-full ring-2 ring-amber-100 bg-amber-50 text-amber-700 flex items-center justify-center font-bold overflow-hidden shrink-0 shadow-xs">
-                                                    {servant.photoURL || servant.profileImage || servant.profilePic ? (
-                                                        <img src={servant.photoURL || servant.profileImage || servant.profilePic} alt={servant.name} className="w-full h-full object-cover" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
-                                                    ) : (
-                                                        <UserCircle size={28} className="text-amber-400" />
-                                                    )}
-                                                </div>
-
-                                                <div>
-                                                    <h3 className="font-black text-slate-800 flex items-center gap-2 group-hover:text-amber-700 transition-colors">
-                                                        {servant.name}
-                                                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-amber-50 text-amber-600 font-bold border border-amber-200/50">
-                                                            {servant.role}
-                                                        </span>
-                                                    </h3>
-                                                    <p className="text-[11px] font-bold text-slate-500 mt-1 flex flex-wrap items-center gap-2">
-                                                        <span className="flex items-center gap-1"><Users size={12} className="text-slate-400" /> {servant.assignedOsra}</span>
-                                                        <span className="flex items-center gap-1 text-indigo-500"><Key size={12} /> {servant.syncKey}</span>
-                                                        {servant.address && (
-                                                            <span className="text-[10px] text-slate-400 flex items-center gap-0.5">
-                                                                <span className="w-1 h-1 rounded-full bg-slate-300 inline-block"></span>
-                                                                {servant.address}
-                                                            </span>
+                                                <div className="flex items-start sm:items-center gap-3 pr-2 min-w-0 flex-1">
+                                                    <div className="w-12 h-12 rounded-full ring-2 ring-amber-200/80 bg-amber-50 text-amber-700 flex items-center justify-center font-bold overflow-hidden shrink-0 shadow-xs">
+                                                        {servant.photoURL || servant.profileImage || servant.profilePic ? (
+                                                            <img src={servant.photoURL || servant.profileImage || servant.profilePic} alt={servant.name} className="w-full h-full object-cover" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                                                        ) : (
+                                                            <UserCircle size={26} className="text-amber-500" />
                                                         )}
-                                                    </p>
+                                                    </div>
+
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex flex-wrap items-center gap-1.5">
+                                                            <h3 className="font-black text-slate-800 text-sm sm:text-base leading-snug group-hover:text-amber-700 transition-colors">
+                                                                {servant.name}
+                                                            </h3>
+                                                            {servant.role && (
+                                                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 font-black border border-amber-200/70">
+                                                                    {servant.role}
+                                                                </span>
+                                                            )}
+                                                            <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md bg-indigo-50 text-[#1B2A59] font-black border border-indigo-200/70">
+                                                                <Layers size={10} /> {sClassLabel}
+                                                            </span>
+                                                        </div>
+                                                        <div className="text-[11px] font-bold text-slate-500 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                                            {sPhone ? (
+                                                                <span className="inline-flex items-center gap-1 text-slate-600" dir="ltr">
+                                                                    <Phone size={11} className="text-slate-400" /> {sPhone}
+                                                                </span>
+                                                            ) : (
+                                                                <span className="inline-flex items-center gap-1 text-amber-700">
+                                                                    <PhoneOff size={11} /> بدون رقم تليفون
+                                                                </span>
+                                                            )}
+                                                            {sMeta?.serviceName && (
+                                                                <span className="text-[10px] text-[#8C621E] font-bold">{sMeta.serviceName}</span>
+                                                            )}
+                                                            {servant.address && (
+                                                                <span className="inline-flex items-center gap-0.5 text-[10px] text-slate-400">
+                                                                    <MapPin size={10} /> {servant.address}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex flex-wrap items-center gap-2 pr-2 md:pr-0 shrink-0">
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setEditingServant(servant);
+                                                        }}
+                                                        className="text-[11px] font-black text-amber-700 bg-amber-50 hover:bg-amber-100 px-3 py-2 rounded-xl border border-amber-200 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                                        title="تعديل بيانات الخادم مباشرة"
+                                                    >
+                                                        <Edit3 size={13} /> تعديل
+                                                    </button>
+                                                    {sPhone && (
+                                                        <>
+                                                            <a
+                                                                href={`tel:${sPhone}`}
+                                                                onClick={(e) => e.stopPropagation()}
+                                                                title="اتصال هاتفياً"
+                                                                className="bg-slate-100 text-slate-700 p-2 rounded-xl hover:bg-slate-200 transition-colors inline-flex items-center justify-center shadow-2xs"
+                                                            >
+                                                                <Phone size={15} />
+                                                            </a>
+                                                            <a
+                                                                href={`sms:${sPhone}`}
+                                                                onClick={(e) => e.stopPropagation()}
+                                                                title="إرسال رسالة نصية SMS"
+                                                                className="bg-sky-50 text-sky-700 p-2 rounded-xl hover:bg-sky-100 border border-sky-200 transition-colors inline-flex items-center justify-center shadow-2xs"
+                                                            >
+                                                                <MessageSquare size={15} />
+                                                            </a>
+                                                            <a
+                                                                href={buildServantApprovalWhatsAppUrl(servant, appSettings.services || []) || `https://wa.me/${cleanPhoneForWhatsapp(sPhone)}`}
+                                                                target="_blank"
+                                                                rel="noreferrer"
+                                                                onClick={(e) => e.stopPropagation()}
+                                                                title="إرسال رسالة القبول والتفعيل على واتساب"
+                                                                className="bg-emerald-50 text-emerald-700 px-2.5 py-2 rounded-xl hover:bg-emerald-100 border border-emerald-200 transition-colors inline-flex items-center justify-center gap-1 text-[11px] font-black shadow-2xs"
+                                                            >
+                                                                <MessageCircle size={15} />
+                                                                <span>واتساب</span>
+                                                            </a>
+                                                        </>
+                                                    )}
+                                                    <span className="text-[11px] font-black text-[#1B2A59] bg-indigo-50 group-hover:bg-indigo-100 px-3 py-2 rounded-xl border border-indigo-200/70 transition-colors inline-flex items-center gap-1">
+                                                        <UserCircle size={13} /> عرض الملف
+                                                    </span>
                                                 </div>
                                             </div>
-
-                                            <div className="flex items-center gap-2 self-end md:self-center">
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        setEditingServant(servant);
-                                                    }}
-                                                    className="text-[11px] font-black text-amber-700 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 rounded-xl border border-amber-200 transition-colors flex items-center gap-1 cursor-pointer"
-                                                    title="تعديل بيانات الخادم مباشرة"
-                                                >
-                                                    <Edit3 size={13} /> تعديل
-                                                </button>
-                                                <span className="text-[11px] font-black text-amber-700 bg-amber-50 group-hover:bg-amber-100 px-3 py-1.5 rounded-xl border border-amber-200/60 transition-colors ml-2 hidden sm:inline-flex items-center gap-1">
-                                                    <UserCircle size={13} /> عرض البروفايل
-                                                </span>
-                                                <a
-                                                    href={`tel:${servant.phone}`}
-                                                    onClick={(e) => e.stopPropagation()}
-                                                    title="اتصال هاتفياً"
-                                                    className="bg-slate-50 text-slate-600 p-2.5 rounded-xl hover:bg-slate-200 transition-colors flex items-center justify-center shadow-xs"
-                                                >
-                                                    <Phone size={16} />
-                                                </a>
-                                                <a
-                                                    href={buildServantApprovalWhatsAppUrl(servant, appSettings.services || []) || `https://wa.me/${cleanPhoneForWhatsapp(servant.phone)}`}
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    onClick={(e) => e.stopPropagation()}
-                                                    title="إرسال رسالة القبول والتفعيل على واتساب"
-                                                    className="bg-green-50 text-green-700 px-2.5 py-2 rounded-xl hover:bg-green-100 border border-green-200 transition-colors flex items-center justify-center gap-1 text-[11px] font-black shadow-xs"
-                                                >
-                                                    <MessageCircle size={15} />
-                                                    <span className="hidden sm:inline">رسالة التفعيل</span>
-                                                </a>
-                                            </div>
-                                        </div>
-                                    ))
+                                        );
+                                    })
                                 )
                             ) : (
                                 /* عرض المخدومين (الأطفال) */
                                 osraChildren.length === 0 ? (
-                                    <div className="text-center py-10 bg-white rounded-[2.5rem] border border-dashed border-slate-300">
-                                        <Users className="text-slate-300 mx-auto mb-3" size={40} />
-                                        <p className="text-slate-500 font-bold text-sm">لا يوجد مخدومين يطابقون البحث.</p>
+                                    <div className="text-center py-10 px-4 bg-white rounded-[2rem] border border-dashed border-[#DFC48F] space-y-3">
+                                        <Users className="text-slate-300 mx-auto" size={42} />
+                                        <p className="text-[#1B2A59] font-black text-sm">لا توجد نتائج مطابقة</p>
+                                        <p className="text-xs font-bold text-[#6E5329]">جرّب تعديل كلمات البحث أو مسح الفلاتر النشطة لعرض جميع المخدومين.</p>
+                                        {hasAnySearchOrFilter && (
+                                            <button
+                                                type="button"
+                                                onClick={handleResetAllFilters}
+                                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-amber-200 text-xs font-black transition-colors cursor-pointer"
+                                            >
+                                                <RotateCcw size={14} /> مسح البحث والفلاتر
+                                            </button>
+                                        )}
                                     </div>
                                 ) : (
-                                    osraChildren.map(child => {
+                                    osraChildren.map((child) => {
                                         const genderTxt = String(child.gender || '').trim();
                                         const isGirl = ['بنت', 'أنثى', 'انثى', 'انثي', 'فتاة'].includes(genderTxt);
+                                        const childMeta = osraMetaByKey.get(String(child.syncKey || '').trim());
+                                        const classLabel = childMeta?.name || child.className || child.osraName || child.syncKey || 'غير محدد';
+                                        const bestPhone = String(getBestPhone(child) || '').trim();
+                                        const cid = String(child.id).trim();
+                                        const isPresentWeek = Boolean(selectedClassAttendance?.servicePresentIds?.has(cid));
+                                        const isAbsentWeek = !isPresentWeek && Boolean(selectedClassAttendance?.explicitAbsentServiceIds?.has(cid));
 
                                         return (
-                                            <div key={child.id} className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4 relative overflow-hidden group">
-                                                <div className={`absolute top-0 right-0 w-1.5 h-full ${isGirl ? 'bg-pink-400' : 'bg-blue-400'}`}></div>
+                                            <div key={child.id} className="bg-white p-3.5 sm:p-4 rounded-2xl shadow-sm border border-[#E7D6B4]/80 hover:border-[#C8942E] hover:shadow-md transition-all flex flex-col md:flex-row md:items-center justify-between gap-3.5 relative overflow-hidden">
+                                                <div className={`absolute top-0 right-0 w-1.5 h-full ${isGirl ? 'bg-pink-400' : 'bg-blue-500'}`}></div>
 
-                                                <div className="pr-2">
-                                                    <h3 className="font-black text-slate-800 flex items-center gap-2">
-                                                        {child.name}
-                                                        <span className={`text-[10px] px-2 py-0.5 rounded-md ${isGirl ? 'bg-pink-50 text-pink-500' : 'bg-blue-50 text-blue-500'}`}>
-                                                            {child.gender || 'غير محدد'}
-                                                        </span>
-                                                    </h3>
-                                                    <p className="text-[11px] font-bold text-slate-400 mt-1 flex items-center gap-1">
-                                                        <Phone size={10} /> {getDisplayPhone(child)}
-                                                    </p>
+                                                <div className="flex items-start sm:items-center gap-3 pr-2 min-w-0 flex-1">
+                                                    <div className="w-12 h-12 rounded-full bg-[#FAF3E3] border-2 border-[#DFC48F] flex items-center justify-center overflow-hidden shrink-0 shadow-2xs">
+                                                        {child.profilePic ? (
+                                                            <img
+                                                                src={child.profilePic}
+                                                                alt={child.name}
+                                                                loading="lazy"
+                                                                onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                                                className="w-full h-full object-cover"
+                                                            />
+                                                        ) : (
+                                                            <User size={22} className="text-[#1B2A59]/70" />
+                                                        )}
+                                                    </div>
+
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex flex-wrap items-center gap-1.5">
+                                                            <h3 className="font-black text-slate-900 text-sm sm:text-base leading-snug">
+                                                                {child.name}
+                                                            </h3>
+                                                            <span className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${isGirl ? 'bg-pink-50 text-pink-700 border-pink-200/70' : 'bg-blue-50 text-blue-700 border-blue-200/70'}`}>
+                                                                {isGirl ? 'بنت' : 'ولد'}
+                                                            </span>
+                                                            <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-md bg-[#FAF3E3] text-[#1B2A59] border border-[#DFC48F]">
+                                                                <Layers size={10} className="text-[#8C621E]" /> {classLabel}
+                                                            </span>
+                                                            {isPresentWeek && (
+                                                                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                                    <CheckCircle size={10} /> حضر هذا الأسبوع
+                                                                </span>
+                                                            )}
+                                                            {isAbsentWeek && (
+                                                                <span className="inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200">
+                                                                    غاب هذا الأسبوع
+                                                                </span>
+                                                            )}
+                                                        </div>
+
+                                                        <div className="text-[11px] font-bold text-slate-500 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                                            <span className={`inline-flex items-center gap-1 ${bestPhone ? 'text-slate-600' : 'text-amber-700'}`}>
+                                                                {bestPhone ? <Phone size={11} className="text-slate-400" /> : <PhoneOff size={11} />}
+                                                                <span>{getDisplayPhone(child)}</span>
+                                                            </span>
+                                                            {child.address && (
+                                                                <span className="inline-flex items-center gap-0.5 text-[10px] text-slate-400">
+                                                                    <MapPin size={10} /> {child.address}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    </div>
                                                 </div>
 
-                                                <div className="flex items-center gap-2">
-                                                    {getBestPhone(child) && (
-                                                        <a href={`tel:${getBestPhone(child)}`} className="bg-slate-50 text-slate-600 p-2.5 rounded-xl hover:bg-slate-200 transition-colors flex items-center justify-center shadow-sm">
-                                                            <Phone size={16} />
-                                                        </a>
+                                                <div className="flex flex-wrap items-center gap-2 pr-2 md:pr-0 shrink-0">
+                                                    {bestPhone && (
+                                                        <>
+                                                            <a
+                                                                href={`tel:${bestPhone}`}
+                                                                title="اتصال هاتفياً"
+                                                                className="bg-slate-100 text-slate-700 px-2.5 py-2 rounded-xl hover:bg-slate-200 transition-colors inline-flex items-center justify-center gap-1 text-xs font-black shadow-2xs"
+                                                            >
+                                                                <Phone size={15} />
+                                                                <span className="sm:hidden">اتصال</span>
+                                                            </a>
+                                                            <a
+                                                                href={`https://wa.me/${cleanPhoneForWhatsapp(bestPhone)}`}
+                                                                target="_blank"
+                                                                rel="noreferrer"
+                                                                title="تواصل عبر واتساب"
+                                                                className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-2 rounded-xl hover:bg-emerald-100 transition-colors inline-flex items-center justify-center gap-1 text-xs font-black shadow-2xs"
+                                                            >
+                                                                <MessageCircle size={15} />
+                                                                <span className="sm:hidden">واتساب</span>
+                                                            </a>
+                                                            <a
+                                                                href={`sms:${bestPhone}`}
+                                                                title="إرسال رسالة نصية SMS"
+                                                                className="bg-sky-50 text-sky-700 border border-sky-200 px-2.5 py-2 rounded-xl hover:bg-sky-100 transition-colors inline-flex items-center justify-center gap-1 text-xs font-black shadow-2xs"
+                                                            >
+                                                                <MessageSquare size={15} />
+                                                                <span className="sm:hidden">SMS</span>
+                                                            </a>
+                                                        </>
                                                     )}
-                                                    {getBestPhone(child) && (
-                                                        <a href={`https://wa.me/${cleanPhoneForWhatsapp(getBestPhone(child))}`} target="_blank" rel="noreferrer" className="bg-green-50 text-green-600 p-2.5 rounded-xl hover:bg-green-100 transition-colors flex items-center justify-center shadow-sm">
-                                                            <MessageCircle size={16} />
-                                                        </a>
-                                                    )}
-                                                    <button onClick={() => navigate(`/info/${child.id}`)} className="flex-1 md:flex-none bg-slate-800 text-white px-4 py-2.5 rounded-xl text-xs font-black hover:bg-slate-700 transition-colors text-center shadow-md">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => navigate(`/info/${child.id}`)}
+                                                        className="flex-1 sm:flex-none bg-[#1B2A59] hover:bg-[#142047] text-amber-100 px-4 py-2 rounded-xl text-xs font-black transition-colors text-center shadow-sm cursor-pointer"
+                                                    >
                                                         عرض الملف
                                                     </button>
                                                 </div>
                                             </div>
-                                        )
+                                        );
                                     })
                                 )
                             )}
