@@ -4,11 +4,14 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import {
     AlertCircle,
     BellRing,
+    CheckCheck,
     CheckCircle2,
     ChevronLeft,
+    Clock,
     Copy,
     ExternalLink,
     Film,
+    HeartHandshake,
     Image as ImageIcon,
     Link2,
     Loader2,
@@ -21,6 +24,7 @@ import {
     Search,
     Send,
     Share2,
+    ShieldCheck,
     SkipForward,
     Square,
     Trash2,
@@ -39,7 +43,7 @@ import {
     getImpersonatedOsra
 } from '../utils/notificationScopeEngine';
 import { readScopedStorage } from '../utils/tenantConfig';
-import { requestAppNotificationPermission } from '../utils/pwaNotificationService';
+import { requestAppNotificationPermission, updateAppIconBadgeCount } from '../utils/pwaNotificationService';
 import {
     MESSAGE_DEFAULT_LINK_LABEL,
     parseVideoEmbedUrl,
@@ -47,6 +51,9 @@ import {
     buildWhatsappDirectLink,
     getAudienceScopeOptions,
     resolveTargetRecipients,
+    isParentsOnlyMessage,
+    getReadParentMessageIds,
+    markParentMessagesAsRead,
     isMessageVisibleInHomeHub,
     isMessageVisibleToChild,
     isMessageTombstoned,
@@ -88,7 +95,7 @@ function playSubtleIncomingChime() {
     }
 }
 
-export function IncomingMessageToastBanner() {
+export function IncomingMessageToastBanner({ onViewMessage = null }) {
     const [toastMsg, setToastMsg] = useState(null);
 
     useEffect(() => {
@@ -100,7 +107,7 @@ export function IncomingMessageToastBanner() {
             setToastMsg(incoming);
             playSubtleIncomingChime();
             if (hideTimer) clearTimeout(hideTimer);
-            hideTimer = setTimeout(() => setToastMsg(null), 7000);
+            hideTimer = setTimeout(() => setToastMsg(null), 9000);
         };
         window.addEventListener('church-incoming-message-toast', handleIncoming);
         return () => {
@@ -111,22 +118,43 @@ export function IncomingMessageToastBanner() {
 
     if (!toastMsg) return null;
 
+    const isParentExclusive = isParentsOnlyMessage(toastMsg);
+
+    const handleJumpToMessage = () => {
+        const current = toastMsg;
+        setToastMsg(null);
+        if (typeof onViewMessage === 'function') {
+            onViewMessage(current);
+            return;
+        }
+        if (typeof document !== 'undefined') {
+            const targetEl =
+                document.getElementById('parent-messages-feed') ||
+                document.getElementById('servant-messages-feed');
+            if (targetEl) {
+                targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        }
+    };
+
     return (
         <div
-            className="fixed top-4 left-4 right-4 z-[140] max-w-md mx-auto rounded-2xl border-2 border-amber-300 text-white shadow-2xl p-3.5 animate-in slide-in-from-top-4 duration-300"
-            style={{ background: 'linear-gradient(135deg, #162447 0%, #1F3463 72%, #8C621E 100%)' }}
+            className="fixed top-4 left-4 right-4 z-[140] max-w-md mx-auto rounded-2xl border-2 border-[#E4BA66] text-white shadow-2xl p-3.5 animate-in slide-in-from-top-4 duration-300"
+            style={{ background: 'linear-gradient(135deg, #152244 0%, #1F3463 68%, #8C621E 100%)' }}
             role="alert"
         >
             <div className="flex items-start justify-between gap-2.5">
-                <div className="flex items-start gap-2.5 min-w-0">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
                     <span className="w-9 h-9 rounded-xl bg-amber-400 text-[#162447] flex items-center justify-center shrink-0 shadow-xs">
-                        <BellRing size={18} />
+                        {isParentExclusive ? <ShieldCheck size={18} /> : <BellRing size={18} />}
                     </span>
-                    <div className="min-w-0">
-                        <span className="text-[10px] font-black text-amber-200 block">
-                            رسالة جديدة من {toastMsg.senderName || 'إدارة الخدمة'}
+                    <div className="min-w-0 flex-1">
+                        <span className="text-[10px] font-black text-amber-200 flex items-center gap-1">
+                            {isParentExclusive
+                                ? 'رسالة جديدة لأولياء الأمور'
+                                : `رسالة جديدة من ${toastMsg.senderName || 'إدارة الخدمة'}`}
                         </span>
-                        <h4 className="font-black text-xs sm:text-sm text-white truncate">
+                        <h4 className="font-black text-xs sm:text-sm text-white truncate mt-0.5">
                             {toastMsg.title || 'إعلان جديد'}
                         </h4>
                         {toastMsg.body && (
@@ -134,6 +162,16 @@ export function IncomingMessageToastBanner() {
                                 {toastMsg.body}
                             </p>
                         )}
+                        <div className="mt-2 flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={handleJumpToMessage}
+                                className="px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-[#162447] text-[11px] font-black inline-flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                            >
+                                <span>عرض الرسالة</span>
+                                <ChevronLeft size={12} />
+                            </button>
+                        </div>
                     </div>
                 </div>
                 <button
@@ -265,12 +303,25 @@ export function EmbeddedVideoPlayer({ videoUrl = '' }) {
 export function BroadcastMessagesFeed({
     mode = 'servant', // 'servant' | 'parent'
     childSyncKey = '',
+    childId = '',
     title = '',
     maxItems = 12,
     onComposeClick = null
 }) {
     const [lightboxImage, setLightboxImage] = useState('');
     const [deletingId, setDeletingId] = useState('');
+    const [parentFilterTab, setParentFilterTab] = useState('all'); // 'all' | 'parents_only' | 'unread'
+
+    const readScopeKey = String(childId || childSyncKey || 'parent').trim();
+    const [readMessageIds, setReadMessageIds] = useState(() =>
+        mode === 'parent' ? getReadParentMessageIds(readScopeKey) : new Set()
+    );
+
+    useEffect(() => {
+        if (mode === 'parent') {
+            setReadMessageIds(getReadParentMessageIds(readScopeKey));
+        }
+    }, [mode, readScopeKey]);
 
     const appSettings = useMemo(() => {
         try {
@@ -330,6 +381,50 @@ export function BroadcastMessagesFeed({
             .slice(0, maxItems);
     }, [rawMessages, mode, childSyncKey, allOsras, accessScope, currentServant, maxItems]);
 
+    const unreadCount = useMemo(() => {
+        if (mode !== 'parent') return 0;
+        return visibleMessages.filter((m) => !readMessageIds.has(String(m.id || '').trim())).length;
+    }, [mode, visibleMessages, readMessageIds]);
+
+    const parentsOnlyCount = useMemo(() => {
+        if (mode !== 'parent') return 0;
+        return visibleMessages.filter((m) => isParentsOnlyMessage(m)).length;
+    }, [mode, visibleMessages]);
+
+    useEffect(() => {
+        if (mode === 'parent') {
+            updateAppIconBadgeCount(unreadCount);
+        }
+    }, [mode, unreadCount]);
+
+    const displayedMessages = useMemo(() => {
+        if (mode !== 'parent') return visibleMessages;
+        if (parentFilterTab === 'parents_only') {
+            return visibleMessages.filter((m) => isParentsOnlyMessage(m));
+        }
+        if (parentFilterTab === 'unread') {
+            return visibleMessages.filter((m) => !readMessageIds.has(String(m.id || '').trim()));
+        }
+        return visibleMessages;
+    }, [mode, visibleMessages, parentFilterTab, readMessageIds]);
+
+    const handleMarkSingleRead = (msgId) => {
+        if (mode !== 'parent' || !msgId) return;
+        const cleanId = String(msgId).trim();
+        if (readMessageIds.has(cleanId)) return;
+        const updated = markParentMessagesAsRead([cleanId], readScopeKey);
+        setReadMessageIds(new Set(updated));
+    };
+
+    const handleMarkAllRead = () => {
+        if (mode !== 'parent' || visibleMessages.length === 0) return;
+        const updated = markParentMessagesAsRead(
+            visibleMessages.map((m) => m.id),
+            readScopeKey
+        );
+        setReadMessageIds(new Set(updated));
+    };
+
     const sectionTitle = title || (
         mode === 'parent'
             ? 'رسائل وإعلانات الأسرة والكنيسة'
@@ -355,61 +450,158 @@ export function BroadcastMessagesFeed({
         return null;
     }
 
+    const isParentMode = mode === 'parent';
+
     return (
-        <section className="coptic-card rounded-3xl p-4 sm:p-5 border border-[#DFC48F] shadow-sm space-y-3.5 animate-card-enter">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7D4AF] pb-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#162447] to-[#8C621E] text-amber-200 flex items-center justify-center shrink-0 shadow-xs">
-                        <Megaphone size={18} />
-                    </span>
-                    <div className="min-w-0">
-                        <h3 className="font-calligraphic text-lg sm:text-xl font-bold text-[#1B2A59] truncate">
-                            {sectionTitle}
-                        </h3>
-                        <p className="text-[11px] font-bold text-[#6E5329]">
-                            {visibleMessages.length > 0
-                                ? `${visibleMessages.length} رسالة وإعلان مفعّل — بث مباشر`
-                                : 'لا توجد رسائل أو إعلانات حالياً'}
-                        </p>
+        <section
+            id={isParentMode ? 'parent-messages-feed' : 'servant-messages-feed'}
+            className={`rounded-3xl p-4 sm:p-5 border shadow-sm space-y-4 animate-card-enter ${
+                isParentMode
+                    ? 'bg-gradient-to-b from-[#FFFDF9] to-[#FAF5E9] border-[#DFC48F]'
+                    : 'coptic-card border-[#DFC48F]'
+            }`}
+        >
+            {/* Header Strip */}
+            <div className="space-y-3 border-b border-[#E7D4AF] pb-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <span className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#162447] via-[#1B2A59] to-[#8C621E] text-amber-200 flex items-center justify-center shrink-0 shadow-sm border border-[#C8942E]/40">
+                            <Megaphone size={18} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="font-calligraphic text-lg sm:text-xl font-bold text-[#1B2A59] leading-tight">
+                                    {sectionTitle}
+                                </h3>
+                                {isParentMode && unreadCount > 0 && (
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black bg-[#C8942E] text-white shadow-2xs shrink-0">
+                                        <BellRing size={10} />
+                                        {unreadCount} رسالة جديدة
+                                    </span>
+                                )}
+                            </div>
+                            <p className="text-[11px] font-bold text-[#6E5329] mt-0.5">
+                                {visibleMessages.length > 0
+                                    ? `${visibleMessages.length} رسالة وإعلان مفعّل — بث مباشر`
+                                    : 'لا توجد رسائل أو إعلانات حالياً'}
+                            </p>
+                        </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                        {isParentMode && unreadCount > 0 && (
+                            <button
+                                type="button"
+                                onClick={handleMarkAllRead}
+                                className="px-3 py-1.5 rounded-xl bg-[#FAF4E8] hover:bg-[#EFE0C2] text-[#1B2A59] border border-[#DFC48F] text-[11px] font-black inline-flex items-center gap-1 transition-colors cursor-pointer"
+                            >
+                                <CheckCheck size={13} className="text-emerald-700" />
+                                <span>تحديد الكل كمقروء</span>
+                            </button>
+                        )}
+                        {onComposeClick && (
+                            <button
+                                type="button"
+                                onClick={onComposeClick}
+                                className="px-3.5 py-2 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-amber-200 text-xs font-black inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                            >
+                                <Send size={14} />
+                                <span>إرسال رسالة</span>
+                            </button>
+                        )}
                     </div>
                 </div>
 
-                {onComposeClick && (
-                    <button
-                        type="button"
-                        onClick={onComposeClick}
-                        className="px-3.5 py-2 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-amber-200 text-xs font-black inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
-                    >
-                        <Send size={14} />
-                        <span>إرسال رسالة</span>
-                    </button>
+                {/* Quick Filter Tabs for Parent App */}
+                {isParentMode && visibleMessages.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [&::-webkit-scrollbar]:hidden">
+                        {[
+                            { id: 'all', label: 'الكل', count: visibleMessages.length },
+                            { id: 'parents_only', label: 'لأولياء الأمور', count: parentsOnlyCount },
+                            { id: 'unread', label: 'غير مقروء', count: unreadCount },
+                        ].map((tab) => {
+                            const active = parentFilterTab === tab.id;
+                            return (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    onClick={() => setParentFilterTab(tab.id)}
+                                    className={`shrink-0 px-3 py-1.5 rounded-full text-[11px] font-black transition-all inline-flex items-center gap-1.5 cursor-pointer border ${
+                                        active
+                                            ? 'bg-[#1B2A59] text-[#F4D078] border-[#1B2A59] shadow-xs'
+                                            : 'bg-[#FFFDF9] text-[#5E5242] border-[#E3D3B3] hover:border-[#C8942E]'
+                                    }`}
+                                >
+                                    <span>{tab.label}</span>
+                                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                                        active ? 'bg-white/15 text-amber-200' : 'bg-[#F5EBD6] text-[#6E5329]'
+                                    }`}>
+                                        {tab.count}
+                                    </span>
+                                </button>
+                            );
+                        })}
+                    </div>
                 )}
             </div>
 
-            {visibleMessages.length > 0 ? (
-                <div className="space-y-3">
-                    {visibleMessages.map((msg) => {
+            {displayedMessages.length > 0 ? (
+                <div className="space-y-3.5">
+                    {displayedMessages.map((msg) => {
                         const allowDelete = mode === 'servant' && canCurrentUserDeleteMessage(msg, accessScope, currentServant);
+                        const isParentExclusive = isParentsOnlyMessage(msg);
+                        const isUnread = isParentMode && !readMessageIds.has(String(msg.id || '').trim());
+
                         return (
                             <article
                                 key={msg.id}
-                                className="bg-[#FFFDF7] border border-[#DFC48F] rounded-2xl p-4 space-y-3 shadow-2xs"
+                                onClick={() => handleMarkSingleRead(msg.id)}
+                                className={`rounded-2xl border overflow-hidden transition-all shadow-2xs ${
+                                    isParentExclusive
+                                        ? 'bg-[#FFFDF9] border-[#DFC48F] border-r-4 border-r-[#C8942E] shadow-sm'
+                                        : isUnread
+                                            ? 'bg-[#FFFDF9] border-[#C8942E]/70 shadow-xs'
+                                            : 'bg-[#FFFDF7] border-[#E5D5B5]'
+                                } ${isParentMode && isUnread ? 'cursor-pointer' : ''}`}
                             >
-                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                {/* Executive Header Band */}
+                                <div className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 ${
+                                    isParentExclusive
+                                        ? 'bg-gradient-to-l from-[#FDF3DF] via-[#FBF5E8] to-[#FFFDF9] border-[#EAD6AE]'
+                                        : 'bg-[#FAF5E9]/55 border-[#EDE1C8]'
+                                }`}>
                                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                        {isParentExclusive && (
+                                            <span className="inline-flex items-center gap-1 text-[10px] font-black bg-gradient-to-l from-[#9A6E1C] to-[#C8942E] text-white px-2.5 py-0.5 rounded-full shadow-2xs">
+                                                <ShieldCheck size={11} className="shrink-0" />
+                                                <span>رسالة خاصة لأولياء الأمور</span>
+                                            </span>
+                                        )}
                                         <span className="text-[10px] font-black bg-[#1B2A59] text-amber-200 px-2.5 py-0.5 rounded-full">
                                             {msg.senderName || 'إدارة الخدمة'}
                                         </span>
-                                        {msg.targetLabel && (
+                                        {msg.senderRole && (
+                                            <span className="text-[10px] font-bold bg-[#FFFDF9] border border-[#DFC48F] text-[#5E4A25] px-2 py-0.5 rounded-full">
+                                                {msg.senderRole}
+                                            </span>
+                                        )}
+                                        {(msg.audienceLabel || msg.targetLabel) && !isParentExclusive && (
                                             <span className="text-[10px] font-black bg-[#EFE0C2] text-[#7A5617] px-2.5 py-0.5 rounded-full">
-                                                {msg.targetLabel}
+                                                {msg.audienceLabel || msg.targetLabel}
+                                            </span>
+                                        )}
+                                        {isUnread && (
+                                            <span className="inline-flex items-center gap-1 text-[10px] font-black bg-emerald-600 text-white px-2 py-0.5 rounded-full">
+                                                <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                                                <span>جديد</span>
                                             </span>
                                         )}
                                     </div>
 
                                     <div className="flex items-center gap-2 shrink-0">
                                         {msg.createdAt && (
-                                            <span className="text-[10px] font-bold text-[#6E5329]">
+                                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#6E5329]">
+                                                <Clock size={11} className="text-[#9A7B47] shrink-0" />
                                                 {new Date(msg.createdAt).toLocaleDateString('ar-EG', {
                                                     day: 'numeric',
                                                     month: 'short',
@@ -422,7 +614,10 @@ export function BroadcastMessagesFeed({
                                             <button
                                                 type="button"
                                                 disabled={deletingId === msg.id}
-                                                onClick={() => handleDeleteMessage(msg)}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    handleDeleteMessage(msg);
+                                                }}
                                                 className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-black inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
                                             >
                                                 {deletingId === msg.id ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} />}
@@ -432,58 +627,98 @@ export function BroadcastMessagesFeed({
                                     </div>
                                 </div>
 
-                                <div>
-                                    {msg.title && (
-                                        <h4 className="font-black text-[#1B2A59] text-sm sm:text-base leading-snug">
-                                            {msg.title}
-                                        </h4>
+                                {/* Card Body & Attachments */}
+                                <div className="p-4 space-y-3">
+                                    <div>
+                                        {msg.title && (
+                                            <h4 className="font-black text-[#1B2A59] text-sm sm:text-base leading-snug">
+                                                {msg.title}
+                                            </h4>
+                                        )}
+                                        {msg.body && (
+                                            <p className="text-xs sm:text-sm font-semibold text-[#3F3322] mt-1.5 leading-relaxed whitespace-pre-line">
+                                                {msg.body}
+                                            </p>
+                                        )}
+                                    </div>
+
+                                    {msg.imageUrl && (
+                                        <div className="relative rounded-2xl overflow-hidden border border-[#DFC48F] bg-[#FAF3E3]">
+                                            <img
+                                                src={msg.imageUrl}
+                                                alt={msg.title || 'صورة مرفقة'}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    handleMarkSingleRead(msg.id);
+                                                    setLightboxImage(msg.imageUrl);
+                                                }}
+                                                className="w-full max-h-72 object-cover cursor-pointer hover:opacity-95 transition-opacity"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    handleMarkSingleRead(msg.id);
+                                                    setLightboxImage(msg.imageUrl);
+                                                }}
+                                                className="absolute bottom-2 left-2 bg-[#162447]/85 text-amber-200 px-2.5 py-1 rounded-xl text-[10px] font-black inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                                <Maximize2 size={12} /> تكبير الصورة
+                                            </button>
+                                        </div>
                                     )}
-                                    {msg.body && (
-                                        <p className="text-xs sm:text-sm font-semibold text-[#4B3D28] mt-1 leading-relaxed whitespace-pre-wrap">
-                                            {msg.body}
-                                        </p>
+
+                                    {msg.videoUrl && <EmbeddedVideoPlayer videoUrl={msg.videoUrl} />}
+
+                                    {msg.linkUrl && (
+                                        <a
+                                            href={sanitizeExternalHttpUrl(msg.linkUrl)}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                handleMarkSingleRead(msg.id);
+                                            }}
+                                            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-l from-[#1B2A59] to-[#263C80] hover:brightness-110 text-amber-100 text-xs font-black shadow-sm transition-all"
+                                        >
+                                            <Link2 size={14} className="text-amber-300" />
+                                            <span>{msg.linkLabel || msg.linkTitle || MESSAGE_DEFAULT_LINK_LABEL}</span>
+                                            <ExternalLink size={13} />
+                                        </a>
+                                    )}
+
+                                    {isParentExclusive && (msg.audienceLabel || msg.targetLabel) && (
+                                        <div className="pt-2 border-t border-[#F0E3C8] flex items-center justify-between gap-2 text-[10px] font-bold text-[#7A5617]">
+                                            <span className="inline-flex items-center gap-1">
+                                                <HeartHandshake size={12} className="text-[#C8942E]" />
+                                                <span>{msg.audienceLabel || msg.targetLabel}</span>
+                                            </span>
+                                            {isUnread && (
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        handleMarkSingleRead(msg.id);
+                                                    }}
+                                                    className="text-[#1B2A59] hover:text-[#9A6E1C] font-black cursor-pointer"
+                                                >
+                                                    تحديد كمقروء
+                                                </button>
+                                            )}
+                                        </div>
                                     )}
                                 </div>
-
-                                {msg.imageUrl && (
-                                    <div className="relative rounded-2xl overflow-hidden border border-[#DFC48F] bg-[#FAF3E3]">
-                                        <img
-                                            src={msg.imageUrl}
-                                            alt={msg.title || 'صورة مرفقة'}
-                                            onClick={() => setLightboxImage(msg.imageUrl)}
-                                            className="w-full max-h-72 object-cover cursor-pointer hover:opacity-95 transition-opacity"
-                                        />
-                                        <button
-                                            type="button"
-                                            onClick={() => setLightboxImage(msg.imageUrl)}
-                                            className="absolute bottom-2 left-2 bg-[#162447]/80 text-amber-200 px-2.5 py-1 rounded-xl text-[10px] font-black inline-flex items-center gap-1 cursor-pointer"
-                                        >
-                                            <Maximize2 size={12} /> تكبير الصورة
-                                        </button>
-                                    </div>
-                                )}
-
-                                {msg.videoUrl && <EmbeddedVideoPlayer videoUrl={msg.videoUrl} />}
-
-                                {msg.linkUrl && (
-                                    <a
-                                        href={sanitizeExternalHttpUrl(msg.linkUrl)}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-l from-[#1B2A59] to-[#263C80] hover:brightness-110 text-amber-100 text-xs font-black shadow-sm transition-all"
-                                    >
-                                        <Link2 size={14} className="text-amber-300" />
-                                        <span>{msg.linkLabel || msg.linkTitle || MESSAGE_DEFAULT_LINK_LABEL}</span>
-                                        <ExternalLink size={13} />
-                                    </a>
-                                )}
                             </article>
                         );
                     })}
                 </div>
             ) : (
-                <div className="text-center py-6 text-xs font-bold text-[#6E5329] bg-[#FAF4E8]/70 rounded-2xl border border-dashed border-[#DFC99B]">
-                    لا توجد رسائل أو إعلانات جديدة حتى الآن.
+                <div className="text-center py-6 px-4 text-xs font-bold text-[#6E5329] bg-[#FAF4E8]/70 rounded-2xl border border-dashed border-[#DFC99B]">
+                    {isParentMode && parentFilterTab === 'unread'
+                        ? 'تمت قراءة جميع الرسائل والإعلانات.'
+                        : isParentMode && parentFilterTab === 'parents_only'
+                            ? 'لا توجد رسائل خاصة بأولياء الأمور حالياً.'
+                            : 'لا توجد رسائل أو إعلانات جديدة حتى الآن.'}
                 </div>
             )}
 
@@ -557,7 +792,7 @@ export default function BroadcastMessageCenter({
     }, [allOsras]);
 
     const audienceOptions = useMemo(
-        () => getAudienceScopeOptions(accessScope, impersonatedOsra?.name || ''),
+        () => getAudienceScopeOptions(accessScope, impersonatedOsra?.name || '', { includeParentsOnly: true }),
         [accessScope, impersonatedOsra?.name]
     );
 
@@ -637,20 +872,32 @@ export default function BroadcastMessageCenter({
     const currentOpt = audienceOptions.find(o => o.id === selectedOptionId) || audienceOptions[0] || {};
     const effectiveTargetType = currentOpt.targetType || 'children';
     const effectiveScopeKind = currentOpt.scopeKind || 'class_children';
+    const isParentsOnlySelection = Boolean(
+        currentOpt.parentsOnly ||
+        effectiveTargetType === 'parents' ||
+        ['all_parents', 'stage_parents', 'class_parents'].includes(effectiveScopeKind)
+    );
     const effectiveStage = currentOpt.fixedStage || (currentOpt.needsStage ? selectedStage : '');
     const effectiveClassKey = currentOpt.fixedSyncKey || (currentOpt.needsClass ? selectedClassKey : '');
 
     const targetLabel = (() => {
         if (effectiveScopeKind === 'all_servants') return 'كل خدام الكنيسة';
         if (effectiveScopeKind === 'all_children') return 'كل مخدومي الكنيسة وأولياء الأمور';
+        if (effectiveScopeKind === 'all_parents') return 'رسالة خاصة لأولياء أمور الكنيسة';
         if (effectiveScopeKind === 'stage_servants') return `خدام ${effectiveStage || 'المرحلة'}`;
         if (effectiveScopeKind === 'stage_children') return `مخدومي ${effectiveStage || 'المرحلة'}`;
+        if (effectiveScopeKind === 'stage_parents') return `رسالة خاصة لأولياء أمور ${effectiveStage || 'المرحلة'}`;
         const osraObj = allOsras.find(o => o.syncKey === effectiveClassKey);
         const clsName = osraObj?.name || effectiveClassKey || 'الفصل';
+        if (effectiveScopeKind === 'class_parents') return `رسالة خاصة لأولياء أمور ${clsName}`;
         return effectiveTargetType === 'servants' ? `خدام ${clsName}` : `مخدومي وأولياء أمور ${clsName}`;
     })();
 
     const draftMessagePreview = {
+        targetType: effectiveTargetType,
+        scopeKind: effectiveScopeKind,
+        parentsOnly: isParentsOnlySelection,
+        audienceLabel: targetLabel,
         title: title.trim() || 'إعلان من الكنيسة',
         body: body.trim(),
         imageUrl: imageUrl.trim(),
@@ -763,6 +1010,10 @@ export default function BroadcastMessageCenter({
         const saved = await saveAndBroadcastMessage({
             syncKey: effectiveClassKey || 'ALL',
             targetType: effectiveTargetType,
+            parentsOnly: isParentsOnlySelection,
+            targetAudience: effectiveScopeKind,
+            audienceType: effectiveScopeKind,
+            audienceLabel: targetLabel,
             scopeKind: effectiveScopeKind,
             targetSyncKey: effectiveClassKey || 'ALL',
             targetStage: effectiveStage,
@@ -839,6 +1090,10 @@ export default function BroadcastMessageCenter({
             const saved = await saveAndBroadcastMessage({
                 syncKey: effectiveClassKey || 'ALL',
                 targetType: effectiveTargetType,
+                parentsOnly: isParentsOnlySelection,
+                targetAudience: effectiveScopeKind,
+                audienceType: effectiveScopeKind,
+                audienceLabel: targetLabel,
                 scopeKind: effectiveScopeKind,
                 targetSyncKey: effectiveClassKey || 'ALL',
                 targetStage: effectiveStage,
@@ -860,7 +1115,9 @@ export default function BroadcastMessageCenter({
             setFeedback({
                 type: saved.cloudError ? 'error' : 'success',
                 text: saved.cloudSynced
-                    ? `تم بث الرسالة لحظياً عبر Firebase لـ (${targetLabel}) وظهورها مباشرة على تطبيق ولي الأمر والخدام.`
+                    ? (isParentsOnlySelection
+                        ? `تم بث الرسالة لحظياً عبر Firebase لـ (${targetLabel}) كإشعار مباشر داخل تطبيق ولي الأمر فقط.`
+                        : `تم بث الرسالة لحظياً عبر Firebase لـ (${targetLabel}) وظهورها مباشرة على تطبيق ولي الأمر والخدام.`)
                     : saved.cloudError
                         ? `تم الحفظ محلياً فقط — تعذر النشر إلى Firebase (${saved.cloudError}).`
                         : `تم حفظ الرسالة محلياً لـ (${targetLabel}).`
@@ -1079,23 +1336,55 @@ export default function BroadcastMessageCenter({
                                         </div>
                                     ) : (
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                            {audienceOptions.map((opt) => (
-                                                <button
-                                                    type="button"
-                                                    key={opt.id}
-                                                    onClick={() => {
-                                                        setSelectedOptionId(opt.id);
-                                                        setLastDispatchedMsg(null);
-                                                    }}
-                                                    className={`p-3 rounded-2xl text-right text-xs font-black border transition-all cursor-pointer ${
-                                                        selectedOptionId === opt.id
-                                                            ? 'bg-[#1B2A59] text-amber-200 border-[#1B2A59] shadow-sm'
-                                                            : 'bg-[#FAF4E8] text-[#4B3D28] border-[#DFC48F] hover:border-[#8C621E]'
-                                                    }`}
-                                                >
-                                                    {opt.label}
-                                                </button>
-                                            ))}
+                                            {audienceOptions.map((opt) => {
+                                                const isParentsOpt = Boolean(opt.parentsOnly || opt.targetType === 'parents');
+                                                const isSelected = selectedOptionId === opt.id;
+                                                return (
+                                                    <button
+                                                        type="button"
+                                                        key={opt.id}
+                                                        onClick={() => {
+                                                            setSelectedOptionId(opt.id);
+                                                            setLastDispatchedMsg(null);
+                                                        }}
+                                                        className={`p-3 rounded-2xl text-right text-xs font-black border transition-all cursor-pointer flex items-center justify-between gap-2 min-w-0 ${
+                                                            isSelected
+                                                                ? (isParentsOpt
+                                                                    ? 'bg-gradient-to-l from-[#1B2A59] to-[#263C7A] text-[#F4D078] border-[#C8942E] shadow-sm'
+                                                                    : 'bg-[#1B2A59] text-amber-200 border-[#1B2A59] shadow-sm')
+                                                                : (isParentsOpt
+                                                                    ? 'bg-[#FDF6E7] text-[#1B2A59] border-[#D9B66D] hover:border-[#9A6E1C]'
+                                                                    : 'bg-[#FAF4E8] text-[#4B3D28] border-[#DFC48F] hover:border-[#8C621E]')
+                                                        }`}
+                                                    >
+                                                        <span className="flex items-center gap-1.5 min-w-0 leading-snug">
+                                                            {isParentsOpt && (
+                                                                <ShieldCheck
+                                                                    size={14}
+                                                                    className={`shrink-0 ${isSelected ? 'text-amber-300' : 'text-[#9A6E1C]'}`}
+                                                                />
+                                                            )}
+                                                            <span className="truncate sm:whitespace-normal">{opt.label}</span>
+                                                        </span>
+                                                        {isParentsOpt && (
+                                                            <span className={`shrink-0 text-[9px] font-black px-2 py-0.5 rounded-full ${
+                                                                isSelected
+                                                                    ? 'bg-amber-400/20 text-amber-200 border border-amber-300/40'
+                                                                    : 'bg-[#EFE0C2] text-[#7A5617]'
+                                                            }`}>
+                                                                ولي الأمر
+                                                            </span>
+                                                        )}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+
+                                    {isParentsOnlySelection && (
+                                        <div className="px-3.5 py-2.5 rounded-2xl bg-gradient-to-l from-[#FDF4E1] to-[#FFFDF9] border border-[#D8B467] flex items-center gap-2 text-[11px] font-black text-[#6E4D14]">
+                                            <HeartHandshake size={15} className="text-[#B6811E] shrink-0" />
+                                            <span>تصل هذه الرسالة كإشعار مباشر داخل تطبيق ولي الأمر فقط (وتُرسل على أرقام أولياء الأمور دون تكرار للإخوة).</span>
                                         </div>
                                     )}
 
@@ -1278,7 +1567,13 @@ export default function BroadcastMessageCenter({
                                             <span>محرك الإرسال الفردي المتتالي عبر واتساب</span>
                                         </h3>
                                         <p className="text-[11px] font-bold text-[#6E5329]">
-                                            المستلمون بأرقام مسجلة: {recipients.length} ({effectiveTargetType === 'servants' ? 'خدام' : 'مخدومين وأولياء أمور'})
+                                            المستلمون بأرقام مسجلة: {recipients.length} ({
+                                                effectiveTargetType === 'servants'
+                                                    ? 'خدام'
+                                                    : isParentsOnlySelection
+                                                        ? 'أولياء أمور فقط (بدون تكرار للإخوة)'
+                                                        : 'مخدومين وأولياء أمور'
+                                            })
                                         </p>
                                     </div>
 

@@ -571,6 +571,7 @@ export default function ParentDashboard() {
                 <BroadcastMessagesFeed
                     mode="parent"
                     childSyncKey={resolvedChildSyncKey}
+                    childId={childInfo?.id || ''}
                     title="رسائل وإعلانات الأسرة والكنيسة"
                 />
 

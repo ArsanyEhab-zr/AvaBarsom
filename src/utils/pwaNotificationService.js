@@ -285,8 +285,18 @@ export function buildIncomingMessageNotificationPayload(message = {}, editionCon
         ? rawImage
         : undefined;
 
+    const isParentsOnly = Boolean(
+        message.parentsOnly === true ||
+        message.targetType === 'parents' ||
+        ['all_parents', 'stage_parents', 'class_parents'].includes(message.scopeKind || message.targetScope)
+    );
+    const rawTitle = String(message.title || 'رسالة جديدة من الخدمة').trim();
+    const displayTitle = isParentsOnly && !rawTitle.includes('أولياء الأمور')
+        ? `رسالة خاصة لأولياء الأمور: ${rawTitle}`
+        : rawTitle;
+
     return {
-        title: String(message.title || 'رسالة جديدة من الخدمة').trim(),
+        title: displayTitle,
         options: {
             body,
             icon: iconPath,
@@ -295,7 +305,7 @@ export function buildIncomingMessageNotificationPayload(message = {}, editionCon
             vibrate: [200, 100, 200],
             tag: `msg_${message.id || Date.now()}`,
             renotify: true,
-            url: message.targetType === 'children' && editionId === 'parent' ? '/#/parent-dashboard' : '/#/'
+            url: (message.targetType === 'children' || isParentsOnly) && editionId === 'parent' ? '/#/parent-dashboard' : '/#/'
         }
     };
 }

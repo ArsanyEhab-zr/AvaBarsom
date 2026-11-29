@@ -7,12 +7,55 @@ import { dispatchNativeAppNotification, triggerIncomingMessageNotification } fro
 import { inferStageFromClass } from './notificationScopeEngine.js';
 import { getScopedStorageKey } from './tenantConfig.js';
 import { buildSmartWhatsAppMessage } from './arabicMessaging.js';
-import { resolvePrimaryContactPhone } from './contactLinks.js';
+import { normalizeContactPhone, resolvePrimaryContactPhone } from './contactLinks.js';
 
 export const MESSAGE_DEFAULT_LINK_LABEL = 'فتح الرابط المرفق';
 
 const TOMBSTONES_STORAGE_KEY = getScopedStorageKey('deleted_messages_tombstones_v1');
 const NOTIFIED_IDS_STORAGE_KEY = getScopedStorageKey('notified_message_ids_v1');
+const PARENT_READ_IDS_PREFIX = getScopedStorageKey('parent_read_msg_ids_v1');
+
+export function isParentsOnlyMessage(msg = {}) {
+    if (!msg || typeof msg !== 'object') return false;
+    const scope = String(msg.scopeKind || msg.targetScope || msg.audienceType || msg.targetAudience || '').trim();
+    return Boolean(
+        msg.parentsOnly === true ||
+        msg.targetType === 'parents' ||
+        scope === 'all_parents' ||
+        scope === 'stage_parents' ||
+        scope === 'class_parents'
+    );
+}
+
+export function getReadParentMessageIds(scopeKey = 'default') {
+    if (typeof window === 'undefined') return new Set();
+    try {
+        const storageKey = `${PARENT_READ_IDS_PREFIX}_${String(scopeKey || 'default').trim()}`;
+        const raw = localStorage.getItem(storageKey);
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(arr) ? arr.map((id) => String(id).trim()).filter(Boolean) : []);
+    } catch (_e) {
+        return new Set();
+    }
+}
+
+export function markParentMessagesAsRead(ids = [], scopeKey = 'default') {
+    const current = getReadParentMessageIds(scopeKey);
+    const list = Array.isArray(ids) ? ids : [ids];
+    list.forEach((id) => {
+        const clean = String(id || '').trim();
+        if (clean) current.add(clean);
+    });
+    if (typeof window !== 'undefined') {
+        try {
+            const storageKey = `${PARENT_READ_IDS_PREFIX}_${String(scopeKey || 'default').trim()}`;
+            localStorage.setItem(storageKey, JSON.stringify(Array.from(current).slice(-300)));
+        } catch (_e) {
+            // Ignore storage quota errors
+        }
+    }
+    return current;
+}
 const memoryTombstones = {};
 const memoryNotifiedIds = new Set();
 let hasPurgedLegacyDemoInSession = false;
@@ -269,7 +312,9 @@ export function formatBroadcastWhatsappText(message = {}, recipient = '') {
     if (typeof recipient === 'object') {
         const targetType =
             recipient.recipientType ||
-            (message.targetType === 'servants' ? 'servant' : 'child');
+            (message.targetType === 'servants'
+                ? 'servant'
+                : (isParentsOnlyMessage(message) ? 'parent' : 'child'));
         return buildSmartWhatsAppMessage('broadcast', {
             person: recipient.person || recipient,
             recipientType: targetType,
@@ -283,8 +328,8 @@ export function formatBroadcastWhatsappText(message = {}, recipient = '') {
     if (!recipientName) return baseBody;
     return buildSmartWhatsAppMessage('broadcast', {
         person: { name: recipientName },
-        recipientType: message.targetType === 'servants' ? 'servant' : 'child',
-        contactOwner: message.targetType === 'servants' ? 'servant' : 'child',
+        recipientType: message.targetType === 'servants' ? 'servant' : (isParentsOnlyMessage(message) ? 'parent' : 'child'),
+        contactOwner: message.targetType === 'servants' ? 'servant' : (isParentsOnlyMessage(message) ? 'unknown' : 'child'),
         customBody: baseBody,
     });
 }
@@ -300,7 +345,7 @@ export function buildWhatsappDirectLink(phone, text) {
 /**
  * استخراج قائمة خيارات الجمهور المستهدف بناءً على الصلاحية الهرمية (4 مستويات)
  */
-export function getAudienceScopeOptions(accessScope = {}, activeOsraName = '') {
+export function getAudienceScopeOptions(accessScope = {}, activeOsraName = '', { includeParentsOnly = false } = {}) {
     if (!accessScope || accessScope.isParent || accessScope.isGuest) return [];
 
     if (accessScope.isSuperAdmin && !accessScope.isImpersonating) {
@@ -352,6 +397,33 @@ export function getAudienceScopeOptions(accessScope = {}, activeOsraName = '') {
                 label: 'مخدومي خدمة أو أسرة محددة',
                 needsStage: false,
                 needsClass: true
+            },
+            {
+                id: 'all_parents',
+                targetType: 'parents',
+                scopeKind: 'all_parents',
+                parentsOnly: true,
+                label: 'أولياء أمور الكنيسة فقط',
+                needsStage: false,
+                needsClass: false
+            },
+            {
+                id: 'stage_parents',
+                targetType: 'parents',
+                scopeKind: 'stage_parents',
+                parentsOnly: true,
+                label: 'أولياء أمور مرحلة محددة فقط',
+                needsStage: true,
+                needsClass: false
+            },
+            {
+                id: 'class_parents',
+                targetType: 'parents',
+                scopeKind: 'class_parents',
+                parentsOnly: true,
+                label: 'أولياء أمور فصل محدد فقط',
+                needsStage: false,
+                needsClass: true
             }
         ];
     }
@@ -392,13 +464,32 @@ export function getAudienceScopeOptions(accessScope = {}, activeOsraName = '') {
                 label: 'مخدومي فصل محدد داخل المرحلة',
                 needsStage: false,
                 needsClass: true
+            },
+            {
+                id: 'stage_parents',
+                targetType: 'parents',
+                scopeKind: 'stage_parents',
+                parentsOnly: true,
+                fixedStage: stName,
+                label: `أولياء أمور المرحلة (${stName}) فقط`,
+                needsStage: false,
+                needsClass: false
+            },
+            {
+                id: 'class_parents',
+                targetType: 'parents',
+                scopeKind: 'class_parents',
+                parentsOnly: true,
+                label: 'أولياء أمور فصل محدد فقط',
+                needsStage: false,
+                needsClass: true
             }
         ];
     }
 
     const activeKey = accessScope.activeSyncKey || '';
     const classTitle = activeOsraName || accessScope.primaryClassName || activeKey || 'الفصل';
-    return [
+    const classOptions = [
         {
             id: 'class_children',
             targetType: 'children',
@@ -409,6 +500,19 @@ export function getAudienceScopeOptions(accessScope = {}, activeOsraName = '') {
             needsClass: false
         }
     ];
+    if (includeParentsOnly) {
+        classOptions.push({
+            id: 'class_parents',
+            targetType: 'parents',
+            scopeKind: 'class_parents',
+            parentsOnly: true,
+            fixedSyncKey: activeKey,
+            label: `أولياء أمور فصل: ${classTitle} فقط`,
+            needsStage: false,
+            needsClass: false
+        });
+    }
+    return classOptions;
 }
 
 /**
@@ -508,14 +612,86 @@ export function resolveTargetRecipients({
             .filter(Boolean);
     }
 
+    const isParentsTarget =
+        targetType === 'parents' ||
+        scopeKind === 'all_parents' ||
+        scopeKind === 'stage_parents' ||
+        scopeKind === 'class_parents';
+
     const activeKids = (children || []).filter((c) => {
         if (!c || c.isDeleted) return false;
         const cKey = String(c.syncKey || '').trim();
-        if (scopeKind === 'all_children') return true;
-        if (scopeKind === 'class_children') return cKey === cleanTargetKey;
-        if (scopeKind === 'stage_children') return allowedStageSyncKeys.has(cKey);
+        if (scopeKind === 'all_children' || scopeKind === 'all_parents') return true;
+        if (scopeKind === 'class_children' || scopeKind === 'class_parents') return cKey === cleanTargetKey;
+        if (scopeKind === 'stage_children' || scopeKind === 'stage_parents') return allowedStageSyncKeys.has(cKey);
         return cKey === cleanTargetKey;
     });
+
+    if (isParentsTarget) {
+        const seenParentPhones = new Map();
+        const dedupedParents = [];
+
+        for (const c of activeKids) {
+            // Prioritize fatherPhone / motherPhone over childPhone for Parents-Only broadcasts
+            const parentCandidates = [];
+            if (c.whatsappTarget === 'father' && c.fatherPhone) {
+                parentCandidates.push({ raw: c.fatherPhone, owner: 'father' });
+            } else if (c.whatsappTarget === 'mother' && c.motherPhone) {
+                parentCandidates.push({ raw: c.motherPhone, owner: 'mother' });
+            }
+            parentCandidates.push(
+                { raw: c.fatherPhone, owner: 'father' },
+                { raw: c.motherPhone, owner: 'mother' },
+                { raw: c.whatsappPhone || c.whatsapp, owner: 'unknown' },
+                { raw: c.phone, owner: 'unknown' },
+                { raw: c.childPhone, owner: 'unknown' }
+            );
+
+            let resolved = null;
+            let owner = 'unknown';
+            for (const cand of parentCandidates) {
+                const parsed = normalizeContactPhone(cand.raw);
+                if (parsed) {
+                    resolved = parsed;
+                    owner = cand.owner;
+                    break;
+                }
+            }
+            if (!resolved) continue;
+
+            const dedupeKey = resolved.whatsappDigits;
+            const childFirst = String(c.name || '').trim().split(/\s+/)[0] || c.name || 'مخدوم';
+            const classLabel = c.osraName || c.className || c.syncKey || '';
+            const ownerTitle = owner === 'father' ? 'والد' : owner === 'mother' ? 'والدة' : 'ولي أمر';
+
+            if (seenParentPhones.has(dedupeKey)) {
+                const existing = seenParentPhones.get(dedupeKey);
+                if (!existing.siblingNames.includes(childFirst)) {
+                    existing.siblingNames.push(childFirst);
+                    existing.subtitle = `${ownerTitle} ${existing.siblingNames.join(' و')}${classLabel ? ` — ${classLabel}` : ''}`;
+                }
+                continue;
+            }
+
+            const entry = {
+                id: `parent_${dedupeKey}`,
+                name: c.name || 'ولي أمر',
+                subtitle: `${ownerTitle} ${childFirst}${classLabel ? ` — ${classLabel}` : ''}`,
+                phone: resolved.rawDisplay,
+                recipientType: 'parent',
+                parentsOnly: true,
+                gender: c.gender || '',
+                className: classLabel,
+                contactOwner: owner,
+                siblingNames: [childFirst],
+                person: c,
+            };
+            seenParentPhones.set(dedupeKey, entry);
+            dedupedParents.push(entry);
+        }
+
+        return dedupedParents;
+    }
 
     return activeKids.map((c) => {
         const contact = resolvePrimaryContactPhone(c);
@@ -566,18 +742,21 @@ export function isMessageVisibleToServant(msg, accessScope = {}, currentServant 
 
 export function isMessageVisibleToChild(msg, childSyncKey = '', allOsras = []) {
     if (!msg || msg.isDeleted || isMessageTombstoned(msg.id) || isDemoOrFakeMessage(msg)) return false;
-    if (msg.targetType !== 'children') return false;
-    if (msg.scopeKind === 'all_children') return true;
+    const isParentTargeted = isParentsOnlyMessage(msg);
+    if (msg.targetType !== 'children' && !isParentTargeted) return false;
+
+    const scope = String(msg.scopeKind || msg.targetScope || '').trim();
+    if (scope === 'all_children' || scope === 'all_parents') return true;
 
     const cleanChildKey = String(childSyncKey || '').trim();
     if (!cleanChildKey) return false;
 
     const msgKey = String(msg.targetSyncKey || msg.syncKey || '').trim();
-    if (msg.scopeKind === 'class_children' || (!msg.scopeKind && msgKey && msgKey !== 'ALL')) {
+    if (scope === 'class_children' || scope === 'class_parents' || (!scope && msgKey && msgKey !== 'ALL')) {
         return msgKey === cleanChildKey;
     }
     const msgStage = String(msg.targetStage || msg.stageName || '').trim();
-    if (msg.scopeKind === 'stage_children' && msgStage) {
+    if ((scope === 'stage_children' || scope === 'stage_parents') && msgStage) {
         const osraMatch = (allOsras || []).find(o => String(o.syncKey || '').trim() === cleanChildKey);
         const childStage = osraMatch?.stageName || inferStageFromClass(osraMatch || cleanChildKey);
         return String(childStage || '').trim() === msgStage;
@@ -587,10 +766,14 @@ export function isMessageVisibleToChild(msg, childSyncKey = '', allOsras = []) {
 
 /**
  * تحديد صلاحية الظهور في شاشة الرئيسية للخدام والقيادة (الواردة من أمين الخدمة + المرسلة لمخدومي الفصل)
+ * رسائل أولياء الأمور فقط (parentsOnly) تظهر في سجل الأدمن العام ولا تتسرب لإشعارات الخدام غير المعنيين
  */
 export function isMessageVisibleInHomeHub(msg, accessScope = {}, currentServant = {}, allOsras = []) {
     if (!msg || msg.isDeleted || isMessageTombstoned(msg.id) || isDemoOrFakeMessage(msg)) return false;
     if (accessScope.isSuperAdmin && !accessScope.isImpersonating) return true;
+
+    // Parents-Only messages must NOT leak into servant home notification feeds
+    if (isParentsOnlyMessage(msg)) return false;
 
     if (msg.targetType === 'servants') {
         return isMessageVisibleToServant(msg, accessScope, currentServant);
@@ -631,9 +814,8 @@ export function canCurrentUserDeleteMessage(msg, accessScope = {}, currentServan
     const msgKey = String(msg.targetSyncKey || msg.syncKey || '').trim();
     return Boolean(
         activeKey &&
-        msg.targetType === 'children' &&
-        msg.scopeKind !== 'all_children' &&
-        msg.scopeKind !== 'stage_children' &&
+        (msg.targetType === 'children' || msg.targetType === 'parents') &&
+        !['all_children', 'stage_children', 'all_parents', 'stage_parents'].includes(msg.scopeKind) &&
         msgKey === activeKey
     );
 }
@@ -644,7 +826,16 @@ export function canCurrentUserDeleteMessage(msg, accessScope = {}, currentServan
 export async function saveAndBroadcastMessage(rawInput = {}, options = {}) {
     const nowIso = new Date().toISOString();
     const msgId = rawInput.id || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const scopeKind = rawInput.scopeKind || rawInput.targetScope || (rawInput.targetType === 'servants' ? 'all_servants' : 'class_children');
+    const scopeKind = rawInput.scopeKind || rawInput.targetScope || (rawInput.targetType === 'servants' ? 'all_servants' : (rawInput.targetType === 'parents' ? 'class_parents' : 'class_children'));
+    const parentsOnly = Boolean(
+        rawInput.parentsOnly === true ||
+        rawInput.targetType === 'parents' ||
+        ['all_parents', 'stage_parents', 'class_parents'].includes(scopeKind)
+    );
+    const resolvedTargetType =
+        rawInput.targetType === 'servants'
+            ? 'servants'
+            : (parentsOnly ? 'parents' : 'children');
     const cleanTargetSyncKey = String(rawInput.targetSyncKey || rawInput.syncKey || '').trim();
     const effectiveSyncKey = (cleanTargetSyncKey && !['ALL', 'MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(cleanTargetSyncKey))
         ? cleanTargetSyncKey
@@ -653,17 +844,22 @@ export async function saveAndBroadcastMessage(rawInput = {}, options = {}) {
     const normalizedVideo = normalizeOptionalHttpUrl(rawInput.videoUrl || '');
     const normalizedLink = normalizeOptionalHttpUrl(rawInput.linkUrl || '');
     const cleanLinkLabel = String(rawInput.linkLabel || rawInput.linkTitle || MESSAGE_DEFAULT_LINK_LABEL).trim();
+    const cleanAudienceLabel = String(rawInput.audienceLabel || rawInput.targetLabel || 'رسالة الكنيسة').trim();
 
     const record = {
         id: msgId,
         syncKey: effectiveSyncKey,
-        targetType: rawInput.targetType === 'servants' ? 'servants' : 'children',
+        targetType: resolvedTargetType,
+        parentsOnly,
+        targetAudience: scopeKind,
+        audienceType: scopeKind,
+        audienceLabel: cleanAudienceLabel,
         scopeKind,
         targetScope: scopeKind,
         targetSyncKey: effectiveSyncKey,
         targetStage: cleanStage,
         stageName: cleanStage,
-        targetLabel: String(rawInput.targetLabel || 'رسالة الكنيسة').trim(),
+        targetLabel: String(rawInput.targetLabel || cleanAudienceLabel).trim(),
         title: String(rawInput.title || 'رسالة جديدة من الخدمة').trim(),
         body: String(rawInput.body || '').trim(),
         imageUrl: String(rawInput.imageUrl || '').trim(),
@@ -697,6 +893,10 @@ export async function saveAndBroadcastMessage(rawInput = {}, options = {}) {
                 id: record.id,
                 syncKey: record.syncKey,
                 targetType: record.targetType,
+                parentsOnly: record.parentsOnly,
+                targetAudience: record.targetAudience,
+                audienceType: record.audienceType,
+                audienceLabel: record.audienceLabel,
                 scopeKind: record.scopeKind,
                 targetScope: record.targetScope,
                 targetSyncKey: record.targetSyncKey,
@@ -719,7 +919,7 @@ export async function saveAndBroadcastMessage(rawInput = {}, options = {}) {
                 isDeleted: false
             };
 
-            const isClassTargeted = effectiveSyncKey !== 'ALL' && (scopeKind === 'class_children' || scopeKind === 'class_servants');
+            const isClassTargeted = effectiveSyncKey !== 'ALL' && ['class_children', 'class_servants', 'class_parents'].includes(scopeKind);
             if (isClassTargeted) {
                 await setDoc(doc(fs, 'Osras', effectiveSyncKey, 'messages', msgId), cloudPayload, { merge: true });
             } else {
@@ -742,7 +942,7 @@ export async function saveAndBroadcastMessage(rawInput = {}, options = {}) {
             title: record.title,
             body: record.body || `رسالة جديدة من ${record.senderName} (${record.targetLabel})`,
             tag: `msg_${msgId}`,
-            url: record.targetType === 'children' ? '/#/parent-dashboard' : '/#/',
+            url: (record.targetType === 'children' || record.targetType === 'parents') ? '/#/parent-dashboard' : '/#/',
             urgent: false,
             fingerprint: `msg_${msgId}`,
             force: true
@@ -1002,7 +1202,7 @@ export async function deleteBroadcastMessage(msgId, syncKey = '', firestore = nu
         }
 
         const scopeKind = String(options.scopeKind || '').trim();
-        const isGlobalOrUnknown = !cleanKey || cleanKey === 'ALL' || ['all_servants', 'stage_servants', 'all_children', 'stage_children'].includes(scopeKind) || !scopeKind;
+        const isGlobalOrUnknown = !cleanKey || cleanKey === 'ALL' || ['all_servants', 'stage_servants', 'all_children', 'stage_children', 'all_parents', 'stage_parents'].includes(scopeKind) || !scopeKind;
         if (isGlobalOrUnknown) {
             tasks.push(
                 setDoc(doc(firestore, 'System', 'mainConfig', 'broadcastMessages', cleanId), tombstonePayload, { merge: true }).catch(() => {})
