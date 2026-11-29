@@ -9,6 +9,7 @@ import { uploadImageWithFallback } from '../utils/cloudinary';
 import { resolveUserAccessScope } from '../utils/notificationScopeEngine';
 import { useSmartNavigation } from '../hooks/useSmartNavigation';
 import { StudentFormModal } from '../components/AddStudent';
+import ChildPhotoPicker from '../components/ChildPhotoPicker';
 import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
 import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 
@@ -41,8 +42,7 @@ export default function ChildInfo() {
     );
     const child = isOutOfScope ? null : rawChild;
 
-    const handlePhotoUpload = async (e) => {
-        const file = e.target.files?.[0];
+    const handlePhotoFile = async (file) => {
         if (!file || !child) return;
         setIsUploadingPhoto(true);
         try {
@@ -142,24 +142,15 @@ export default function ChildInfo() {
                 {/* ─── Header ─── */}
                 <div className="coptic-card flex items-center justify-between mb-6 p-5 rounded-[2.5rem]">
                     <div className="flex items-center gap-4">
-                        <div className="relative group">
-                            <div className={`w-20 h-20 rounded-full flex items-center justify-center shadow-inner overflow-hidden border-4 ${isGirl ? 'bg-pink-50 text-pink-600' : 'bg-[#EFF3FA] text-[#1B2A59]'} ${isBday ? 'border-[#C8942E]' : 'border-white'}`}>
-                                {isUploadingPhoto ? (
-                                    <Loader2 className="animate-spin text-[#1B2A59]" size={24} />
-                                ) : child.profilePic ? (
-                                    <img 
-                                        src={child.profilePic} 
-                                        className="w-full h-full object-cover" 
-                                        alt={child.name} 
-                                        onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                                    />
-                                ) : <User size={34} />}
-                            </div>
-                            <label className="absolute bottom-0 right-0 bg-[#1B2A59] hover:bg-[#243875] text-[#F4D078] p-1.5 rounded-full cursor-pointer shadow-md transition-transform active:scale-95" title="تغيير الصورة">
-                                <Camera size={14} />
-                                <input type="file" accept="image/*" className="hidden" onChange={handlePhotoUpload} disabled={isUploadingPhoto} />
-                            </label>
-                        </div>
+                        <ChildPhotoPicker
+                            variant="compact"
+                            photoUrl={child.profilePic}
+                            altText={child.name}
+                            isUploading={isUploadingPhoto}
+                            onFileSelected={handlePhotoFile}
+                            avatarBgClass={isGirl ? 'bg-pink-50 text-pink-600' : 'bg-[#EFF3FA] text-[#1B2A59]'}
+                            avatarBorderClass={isBday ? 'border-[#C8942E]' : 'border-white'}
+                        />
                         <div>
                             <h1 className="text-xl md:text-2xl font-black text-[#1B2A59]">{child.name}</h1>
                             <span className={`inline-block mt-1 px-3 py-1 rounded-full text-[10px] font-black border ${isGirl ? 'bg-pink-50 text-pink-700 border-pink-200' : 'bg-[#F5EBD6] text-[#8B6217] border-[#DFC99B]'}`}>

@@ -27,6 +27,7 @@ import { logActivity } from '../utils/activityLogger';
 import { getImpersonatedOsra, resolveUserAccessScope } from '../utils/notificationScopeEngine';
 import { readScopedStorage } from '../utils/tenantConfig';
 import useAutoSync from '../hooks/useAutoSync';
+import ChildPhotoPicker from './ChildPhotoPicker';
 
 const ARABIC_MONTHS = {
     'يناير': 1, 'فبراير': 2, 'مارس': 3, 'ابريل': 4, 'إبريل': 4, 'أبريل': 4,
@@ -128,8 +129,7 @@ export function StudentFormModal({
                 ? (form.childPhone || form.motherPhone || form.fatherPhone)
                 : (form.motherPhone || form.fatherPhone || form.childPhone);
 
-    const handlePhotoChange = async (e) => {
-        const file = e.target.files?.[0];
+    const handlePhotoFile = async (file) => {
         if (!file) return;
         setIsUploadingPhoto(true);
         try {
@@ -276,42 +276,14 @@ export function StudentFormModal({
             </div>
 
             <form onSubmit={handleSubmit} className="p-5 sm:p-7 space-y-6">
-                {/* Centered Circular Avatar Photo Uploader */}
-                <div className="flex flex-col items-center gap-2.5 bg-[#FFFDF7] border border-[#C8942E]/30 rounded-3xl p-5 shadow-xs">
-                    <label className="relative cursor-pointer group">
-                        <div className="w-28 h-28 rounded-full bg-[#FAF4E8] ring-4 ring-[#C8942E]/30 border-2 border-[#C8942E]/60 shadow-lg flex items-center justify-center overflow-hidden transition-transform group-hover:scale-[1.03]">
-                            {isUploadingPhoto ? (
-                                <div className="flex flex-col items-center text-[#1B2A59]">
-                                    <Loader2 className="animate-spin mb-1" size={26} />
-                                    <span className="text-[10px] font-black">جاري الرفع</span>
-                                </div>
-                            ) : form.profilePic ? (
-                                <img
-                                    src={form.profilePic}
-                                    alt={form.name || 'صورة المخدوم'}
-                                    onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                                    className="w-full h-full object-cover"
-                                />
-                            ) : (
-                                <User className="text-[#9E7628]" size={40} />
-                            )}
-                        </div>
-                        <span className="absolute -bottom-1 -left-1 w-9 h-9 rounded-full bg-[#1B2A59] text-[#F4D078] border-2 border-[#FFFDF7] shadow-md flex items-center justify-center group-hover:bg-[#8C621E] group-hover:text-white transition-colors">
-                            <Camera size={16} />
-                        </span>
-                        <input
-                            type="file"
-                            accept="image/*"
-                            className="hidden"
-                            onChange={handlePhotoChange}
-                            disabled={isUploadingPhoto}
-                        />
-                    </label>
-                    <p className="text-xs font-black text-[#6E604F] flex items-center gap-1.5">
-                        <Upload size={13} className="text-[#9E7628]" />
-                        اضغط على الدائرة لرفع أو تغيير صورة المخدوم (Cloudinary)
-                    </p>
-                </div>
+                {/* Dual-Choice Circular Student Photo Picker (Camera OR Gallery) */}
+                <ChildPhotoPicker
+                    photoUrl={form.profilePic}
+                    altText={form.name || 'صورة المخدوم'}
+                    isUploading={isUploadingPhoto}
+                    onFileSelected={handlePhotoFile}
+                    onClear={() => setForm(prev => ({ ...prev, profilePic: '' }))}
+                />
 
                 {/* Section 1: البيانات الأساسية */}
                 <section className="bg-[#FFFDF7] border border-[#C8942E]/30 rounded-3xl p-5 shadow-xs space-y-4">
