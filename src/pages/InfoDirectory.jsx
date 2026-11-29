@@ -6,7 +6,8 @@ import { Search, Phone, Info, ChevronLeft, Gift, Cake, User, UserPlus, Edit3, Me
 import BottomNav from '../components/BottomNav';
 import { StudentFormModal } from '../components/AddStudent';
 import { readScopedStorage } from '../utils/tenantConfig';
-import { resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import { buildChildSearchFields, extractBirthMonthNumber, matchesMultiTokenSearch } from '../utils/arabicSearch';
 
 export default function InfoDirectory() {
@@ -158,6 +159,17 @@ export default function InfoDirectory() {
                         filteredChildren.map(child => {
                             const isBday = isBirthdayToday(child.birthDate); // فحص عيد الميلاد
                             const contact = resolvePrimaryContactPhone(child);
+                            const smartWaUrl = contact.hasPhone
+                                ? buildWhatsAppLink(
+                                      contact,
+                                      buildSmartWhatsAppMessage(isBday ? 'birthday' : 'quick_contact', {
+                                          person: child,
+                                          recipientType: 'child',
+                                          contactOwner: contact.contactOwner,
+                                          className: child.osraName || child.className || child.syncKey || '',
+                                      })
+                                  )
+                                : '';
 
                             return (
                                 <div
@@ -253,7 +265,7 @@ export default function InfoDirectory() {
                                                     <span>اتصال</span>
                                                 </a>
                                                 <a
-                                                    href={contact.whatsappHref}
+                                                    href={smartWaUrl || contact.whatsappHref}
                                                     target="_blank"
                                                     rel="noopener noreferrer"
                                                     onClick={(e) => e.stopPropagation()}

@@ -23,6 +23,8 @@ import { ActiveFridayLessonCard } from '../components/CopticBookProgressionSecti
 import { aggregateMonthlyPoints, getMonthKeyFromDate, formatArabicMonthKey } from '../utils/pointsMath';
 import { useWeeklyClassActivity } from '../hooks/useWeeklyClassActivity';
 import { useChurchDataEngine } from '../hooks/useChurchDataEngine';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import { useUrgentInterventionAlerts } from '../hooks/useUrgentInterventionAlerts';
 import UrgentInterventionModal from '../components/UrgentInterventionModal';
 import WeeklyClassActivitySummary from '../components/WeeklyClassActivitySummary';
@@ -446,17 +448,29 @@ export default function Home() {
     };
 
     const generateMissedFridayMsg = (child, specificTarget = null) => {
-        const title = child.gender === 'بنت' ? 'مخدومتنا' : 'مخدومنا';
-        const namePart = child.name ? child.name.split(' ')[0] : '';
-        let msg = `وحشتنا يا ${title} ${namePart ? `(${namePart})` : ''}!\nمجتش ليه الجمعة اللي فاتت؟ مكانك كان فاضي، مستنيينك الجمعة الجاية ضروري!`;
-
+        const resolvedContact = resolvePrimaryContactPhone(child);
         let phoneStr = '';
-        if (specificTarget === 'father' && child.fatherPhone) phoneStr = child.fatherPhone;
-        else if (specificTarget === 'mother' && child.motherPhone) phoneStr = child.motherPhone;
-        else if (specificTarget === 'child' && child.childPhone) phoneStr = child.childPhone;
-        else phoneStr = getTargetPhone(child);
+        let targetOwner = resolvedContact.contactOwner;
+        if (specificTarget === 'father' && child.fatherPhone) {
+            phoneStr = child.fatherPhone;
+            targetOwner = 'father';
+        } else if (specificTarget === 'mother' && child.motherPhone) {
+            phoneStr = child.motherPhone;
+            targetOwner = 'mother';
+        } else if (specificTarget === 'child' && child.childPhone) {
+            phoneStr = child.childPhone;
+            targetOwner = 'child';
+        } else {
+            phoneStr = resolvedContact.hasPhone ? resolvedContact.rawDisplay : getTargetPhone(child);
+        }
 
-        return `https://api.whatsapp.com/send?phone=${cleanPhoneNumber(phoneStr)}&text=${encodeURIComponent(msg)}`;
+        const msg = buildSmartWhatsAppMessage('visitation', {
+            person: child,
+            recipientType: 'child',
+            contactOwner: targetOwner,
+            className: child.osraName || child.className || child.syncKey || '',
+        });
+        return buildWhatsAppLink(phoneStr, msg);
     };
 
     const masterOsras = useMemo(() => {

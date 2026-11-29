@@ -32,6 +32,8 @@ import ScopedNotificationCenter from '../components/ScopedNotificationCenter';
 import { useSmartNavigation } from '../hooks/useSmartNavigation';
 import { DEFAULT_CHURCH_LOGO_PATH, resolveOsraLogoUrl } from '../utils/realChurchStructure';
 import { buildServantApprovalWhatsAppUrl } from '../utils/whatsappHelper';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import {
     ARABIC_MONTH_OPTIONS,
     extractBirthMonthNumber,
@@ -1421,7 +1423,17 @@ export default function MasterDashboard() {
                                                                 <MessageSquare size={15} />
                                                             </a>
                                                             <a
-                                                                href={buildServantApprovalWhatsAppUrl(servant, appSettings.services || []) || `https://wa.me/${cleanPhoneForWhatsapp(sPhone)}`}
+                                                                href={
+                                                                    buildServantApprovalWhatsAppUrl(servant, appSettings.services || []) ||
+                                                                    buildWhatsAppLink(
+                                                                        sPhone,
+                                                                        buildSmartWhatsAppMessage('quick_contact', {
+                                                                            person: servant,
+                                                                            recipientType: 'servant',
+                                                                            className: servant.assignedOsra || servant.osraName || servant.syncKey || '',
+                                                                        })
+                                                                    )
+                                                                }
                                                                 target="_blank"
                                                                 rel="noreferrer"
                                                                 onClick={(e) => e.stopPropagation()}
@@ -1537,7 +1549,19 @@ export default function MasterDashboard() {
                                                                 <span className="sm:hidden">اتصال</span>
                                                             </a>
                                                             <a
-                                                                href={`https://wa.me/${cleanPhoneForWhatsapp(bestPhone)}`}
+                                                                href={(() => {
+                                                                    const resolvedContact = resolvePrimaryContactPhone(child);
+                                                                    const smartMsg = buildSmartWhatsAppMessage(
+                                                                        isAbsentWeek ? 'visitation' : 'quick_contact',
+                                                                        {
+                                                                            person: child,
+                                                                            recipientType: 'child',
+                                                                            contactOwner: resolvedContact.contactOwner,
+                                                                            className: classLabel !== 'غير محدد' ? classLabel : '',
+                                                                        }
+                                                                    );
+                                                                    return buildWhatsAppLink(resolvedContact.hasPhone ? resolvedContact : bestPhone, smartMsg);
+                                                                })()}
                                                                 target="_blank"
                                                                 rel="noreferrer"
                                                                 title="تواصل عبر واتساب"

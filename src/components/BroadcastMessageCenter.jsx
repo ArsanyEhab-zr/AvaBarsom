@@ -699,7 +699,7 @@ export default function BroadcastMessageCenter({
     const openRecipientWhatsapp = (rec, idx, markAsSent = true) => {
         if (!rec) return;
         const msgObj = activeDispatcherMessage;
-        const text = formatBroadcastWhatsappText(msgObj, personalizeNames ? rec.name : '');
+        const text = formatBroadcastWhatsappText(msgObj, personalizeNames ? rec : '');
         const waUrl = buildWhatsappDirectLink(rec.phone, text);
         window.open(waUrl, '_blank', 'noopener,noreferrer');
         if (markAsSent) {
@@ -928,7 +928,7 @@ export default function BroadcastMessageCenter({
         const batch = (pending.length > 0 ? pending : recipients).slice(0, 5);
         if (batch.length === 0) return;
         batch.forEach((rec) => {
-            const text = formatBroadcastWhatsappText(activeDispatcherMessage, personalizeNames ? rec.name : '');
+            const text = formatBroadcastWhatsappText(activeDispatcherMessage, personalizeNames ? rec : '');
             window.open(buildWhatsappDirectLink(rec.phone, text), '_blank', 'noopener,noreferrer');
         });
         setSentRecipientIds((prev) => {
@@ -1447,7 +1447,7 @@ export default function BroadcastMessageCenter({
                                         {recipients.map((rec) => {
                                             const personalText = formatBroadcastWhatsappText(
                                                 activeDispatcherMessage,
-                                                personalizeNames ? rec.name : ''
+                                                personalizeNames ? rec : ''
                                             );
                                             const waUrl = buildWhatsappDirectLink(rec.phone, personalText);
                                             const isSent = sentRecipientIds.has(rec.id);

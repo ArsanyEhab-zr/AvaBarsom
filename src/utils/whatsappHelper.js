@@ -1,6 +1,8 @@
 // src/utils/whatsappHelper.js
 // مساعد رسائل الواتساب الرسمية لقبول وتفعيل الخدام — كنيسة الأنبا برسوم العريان بطهنشا (0 Emojis)
 
+import { buildSmartWhatsAppMessage, inferArabicGender } from './arabicMessaging.js';
+
 const ARABIC_INDIC_MAP = {
     '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
     '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
@@ -174,27 +176,35 @@ export function resolveServantWhatsappContext(servant = {}, servicesList = [], e
 }
 
 /**
- * Builds the official church-branded Arabic WhatsApp acceptance message (`0 Emojis`).
+ * Builds the official church-branded Arabic WhatsApp acceptance message (`0 Emojis`),
+ * automatically adapting grammar for male (`خادم`) vs female (`خادمة`) servants.
  */
 export function buildServantApprovalWhatsAppMessage(servant = {}, servicesList = [], explicitAppUrl = '') {
     const ctx = resolveServantWhatsappContext(servant, servicesList, explicitAppUrl);
+    const inferredGender = inferArabicGender(servant, {
+        className: ctx.osraName,
+        serviceName: ctx.serviceName,
+        role: ctx.roleLabel,
+    });
+    const genderAdjustedRole =
+        inferredGender === 'female'
+            ? ctx.roleLabel
+                  .replace(/^خادم فصل$/, 'خادمة فصل')
+                  .replace(/^أمين مرحلة$/, 'أمينة مرحلة')
+                  .replace(/^أمين خدمة عام$/, 'أمينة خدمة عام')
+            : ctx.roleLabel;
 
-    return [
-        `سلام ونعمة يا ${ctx.servantName}،`,
-        `نرحب بك في خدمة كنيسة الأنبا برسوم العريان بطهنشا.`,
-        `تمت الموافقة على طلب انضمامك وتفعيل حسابك بنجاح بالبيانات التالية:`,
-        ``,
-        `- الخدمة: ${ctx.serviceName}`,
-        `- الأسرة / الفصل: ${ctx.osraName}`,
-        `- الصلاحية: ${ctx.roleLabel}`,
-        `- رقم الدخول المسجل: ${ctx.loginPhone}`,
-        `- مفتاح الأسرة الخاص: ${ctx.uniqueOsraKey}`,
-        ``,
-        `يمكنك الآن الدخول إلى تطبيق الخدام لمتابعة الغياب والمنهج والافتقاد من خلال الرابط:`,
-        `${ctx.servantAppUrl}`,
-        ``,
-        `ربنا يبارك خدمتك ويعوض تعب محبتك.`
-    ].join('\n');
+    return buildSmartWhatsAppMessage('servant_approval', {
+        person: { ...servant, name: ctx.servantName },
+        recipientType: 'servant',
+        className: ctx.osraName,
+        serviceName: ctx.serviceName,
+        roleLabel: genderAdjustedRole,
+        loginPhone: ctx.loginPhone,
+        uniqueOsraKey: ctx.uniqueOsraKey,
+        servantAppUrl: ctx.servantAppUrl,
+        includeFullNameHeader: true,
+    });
 }
 
 /**

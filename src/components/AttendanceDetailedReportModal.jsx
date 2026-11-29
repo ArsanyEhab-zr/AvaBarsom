@@ -1,6 +1,8 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import * as XLSX from 'xlsx';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import {
     X,
     Church,
@@ -215,10 +217,16 @@ export default function AttendanceDetailedReportModal({
     if (!isOpen) return null;
 
     const buildWhatsappMissingHref = (row, sessionLabel) => {
-        const firstName = (row.name || '').split(' ')[0] || 'مخدومنا';
-        const prefix = row.child?.gender === 'بنت' ? 'مخدومتنا' : 'مخدومنا';
-        const msg = `سلام ونعمة يا ${prefix} ${firstName}\nافتقدناك جداً في ${sessionLabel} (أسبوع ${selectedDate})، مكانك غالي وسطينا ومستنيينك الأسبوع الجاي في الكنيسة!`;
-        return `https://wa.me/${row.waPhone}?text=${encodeURIComponent(msg)}`;
+        const childObj = row.child || { name: row.name };
+        const contact = resolvePrimaryContactPhone(childObj);
+        const msg = buildSmartWhatsAppMessage('absence_alert', {
+            person: childObj,
+            recipientType: 'child',
+            contactOwner: contact.contactOwner,
+            className: className || childObj.osraName || childObj.syncKey || '',
+            sessionLabel: sessionLabel ? `${sessionLabel} - أسبوع ${selectedDate}` : `أسبوع ${selectedDate}`,
+        });
+        return buildWhatsAppLink(contact.hasPhone ? contact : row.waPhone, msg);
     };
 
     const handleCopyWhatsappText = async () => {

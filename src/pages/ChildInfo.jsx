@@ -9,6 +9,8 @@ import { uploadImageWithFallback } from '../utils/cloudinary';
 import { resolveUserAccessScope } from '../utils/notificationScopeEngine';
 import { useSmartNavigation } from '../hooks/useSmartNavigation';
 import { StudentFormModal } from '../components/AddStudent';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 
 export default function ChildInfo() {
     const { goBack } = useSmartNavigation();
@@ -221,7 +223,21 @@ export default function ChildInfo() {
                                 <p className="font-black text-emerald-900 text-sm" dir="ltr">{primaryPhone || 'غير محدد'}</p>
                             </div>
                             {primaryPhone && (
-                                <a href={`https://wa.me/2${primaryPhone}`} target="_blank" rel="noreferrer" className="bg-emerald-600 text-white px-4 py-2 rounded-xl text-xs font-black shadow-md hover:bg-emerald-700 transition-all">
+                                <a
+                                    href={(() => {
+                                        const contact = resolvePrimaryContactPhone(child);
+                                        const msg = buildSmartWhatsAppMessage(isBday ? 'birthday' : 'quick_contact', {
+                                            person: child,
+                                            recipientType: 'child',
+                                            contactOwner: contact.contactOwner,
+                                            className: child.osraName || child.className || child.syncKey || '',
+                                        });
+                                        return buildWhatsAppLink(contact.hasPhone ? contact : primaryPhone, msg);
+                                    })()}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="bg-emerald-600 text-white px-4 py-2 rounded-xl text-xs font-black shadow-md hover:bg-emerald-700 transition-all"
+                                >
                                     مراسلة
                                 </a>
                             )}

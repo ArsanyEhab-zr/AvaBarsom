@@ -3,6 +3,8 @@ import { X, Phone, MessageCircle, AlertTriangle, CheckCircle, Clock, ShieldAlert
 import LogVisitationModal from './LogVisitationModal';
 import { db } from '../db/database';
 import useAutoSync from '../hooks/useAutoSync';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 
 export default function UrgentInterventionModal({ isOpen, onClose, urgentCases = [] }) {
     const { triggerAutoSync } = useAutoSync();
@@ -30,11 +32,17 @@ export default function UrgentInterventionModal({ isOpen, onClose, urgentCases =
     };
 
     const getWhatsAppUrl = (c) => {
-        const phone = cleanPhone(getPrimaryPhone(c));
-        if (!phone) return null;
-        const firstName = (c.name || '').split(' ')[0] || 'مخدومنا الغالي';
-        const msg = `سلام ونعمة يا ${firstName}.. قدسك والخدام بنطمن عليك وافتقدناك جداً في الكنيسة، بنصلي تكون بكل خير ومستنيينك الجمعة الجاية تنورنا!`;
-        return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(msg)}`;
+        const contact = resolvePrimaryContactPhone(c);
+        const target = contact.hasPhone ? contact : getPrimaryPhone(c);
+        if (!target) return null;
+        const msg = buildSmartWhatsAppMessage('absence_alert', {
+            person: c,
+            recipientType: 'child',
+            contactOwner: contact.contactOwner,
+            className: c.osraName || c.className || c.syncKey || '',
+            missedWeeks: Number(c.consecutiveAbsences || c.missedWeeks || 0),
+        });
+        return buildWhatsAppLink(target, msg) || null;
     };
 
     const handleSnooze = async (childId) => {

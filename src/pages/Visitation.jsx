@@ -11,6 +11,8 @@ import useAutoSync from '../hooks/useAutoSync';
 import { logActivity } from '../utils/activityLogger';
 import LogVisitationModal from '../components/LogVisitationModal';
 import { getVisitationInfo, formatLastVisitedDate } from '../utils/visitationTypes';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildRecipientPhrasing, buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 
 export default function Visitation() {
     const { triggerAutoSync } = useAutoSync();
@@ -117,16 +119,31 @@ export default function Visitation() {
     };
 
     const generateVisitationMsg = (child) => {
-        const title = child.gender === 'بنت' ? 'مخدومتنا الجميلة' : 'مخدومنا الغالي';
-        const namePart = child.name ? child.name.split(' ')[0] : '';
-        let msg = `أزيك يا ${title} ${namePart ? `(${namePart})` : ''}!\nعامل إيه؟ افتقدناك جداً وحابين نطمن عليك..`;
-        return `https://api.whatsapp.com/send?phone=${cleanPhoneNumber(getTargetPhone(child))}&text=${encodeURIComponent(msg)}`;
+        const contact = resolvePrimaryContactPhone(child);
+        const msg = buildSmartWhatsAppMessage('visitation', {
+            person: child,
+            recipientType: 'child',
+            contactOwner: contact.contactOwner,
+            className: child.osraName || child.className || child.syncKey || '',
+        });
+        return buildWhatsAppLink(contact.hasPhone ? contact : getTargetPhone(child), msg);
     };
 
     const generateOnMyWayMsg = (child) => {
-        const namePart = child.name ? child.name.split(' ')[0] : '';
-        let msg = `أزيك يا ${namePart ? `(${namePart})` : 'مخدوم'}!\nأنا في طريقي ليك دلوقتي عشان أسلم عليك، جاهز؟`;
-        return `https://api.whatsapp.com/send?phone=${cleanPhoneNumber(getTargetPhone(child))}&text=${encodeURIComponent(msg)}`;
+        const contact = resolvePrimaryContactPhone(child);
+        const phrasing = buildRecipientPhrasing({
+            person: child,
+            recipientType: 'child',
+            contactOwner: contact.contactOwner,
+            className: child.osraName || child.className || child.syncKey || '',
+        });
+        const body = phrasing.isDirectToChild
+            ? (phrasing.gender === 'female'
+                ? 'أنا في طريقي إليكِ الآن للافتقاد والسلام عليكِ، ربنا يباركك.'
+                : 'أنا في طريقي إليك الآن للافتقاد والسلام عليك، ربنا يباركك.')
+            : `أنا في طريقي إليكم الآن للافتقاد والاطمئنان على ${phrasing.subjectNoun} والأسرة الكريمة، ${phrasing.blessVerb}.`;
+        const msg = `${phrasing.salutation}،\n${body}`;
+        return buildWhatsAppLink(contact.hasPhone ? contact : getTargetPhone(child), msg);
     };
 
     return (

@@ -10,6 +10,8 @@ import useAutoSync from '../hooks/useAutoSync';
 import BottomNav from '../components/BottomNav';
 import AttendanceDetailedReportModal from '../components/AttendanceDetailedReportModal';
 import { logActivity } from '../utils/activityLogger';
+import { buildSmsLink, buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import {
     getDefaultServiceDateForClass,
     getClassScheduleConfig,
@@ -548,13 +550,18 @@ export default function Attendance() {
     };
 
     const generateMissedServiceMsg = (child) => {
-        const title = child.gender === 'بنت' ? 'مخدومتنا' : 'مخدومنا';
-        const namePart = child.name ? child.name.split(' ')[0] : 'يا مخدوم';
-        let msg = `وحشتنا يا ${title} (${namePart})!\nمجتش ليه يوم ${selectedDate}؟ مكانك كان فاضي، مستنيينك في الكنيسة!`;
-        const phone = cleanPhoneNumber(getTargetPhone(child));
+        const contact = resolvePrimaryContactPhone(child);
+        const msg = buildSmartWhatsAppMessage('visitation', {
+            person: child,
+            recipientType: 'child',
+            contactOwner: contact.contactOwner,
+            className: child.osraName || child.className || child.syncKey || '',
+            sessionLabel: selectedDate ? `يوم ${selectedDate}` : '',
+        });
+        const target = contact.hasPhone ? contact : getTargetPhone(child);
         return {
-            whatsapp: `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`,
-            sms: `sms:${phone}?body=${encodeURIComponent(msg)}`
+            whatsapp: buildWhatsAppLink(target, msg),
+            sms: buildSmsLink(target, msg),
         };
     };
 

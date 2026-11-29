@@ -28,6 +28,8 @@ import {
     TrendingUp
 } from 'lucide-react';
 import { collection, getDocs, doc, getDoc, updateDoc, setDoc, query, where, addDoc } from 'firebase/firestore';
+import { buildWhatsAppLink } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import { getAuth, updateProfile } from 'firebase/auth';
 import { firestore } from '../db/firebase';
 import { db } from '../db/database';
@@ -828,7 +830,14 @@ export default function ServantProfile({ servantData = null, servant = null, isO
                             </a>
 
                             <a 
-                                href={`https://wa.me/${cleanPhoneForWhatsapp(profile.phone)}`} 
+                                href={buildWhatsAppLink(
+                                    profile.phone,
+                                    buildSmartWhatsAppMessage('quick_contact', {
+                                        person: profile,
+                                        recipientType: 'servant',
+                                        className: profile.assignedOsra || profile.osraName || profile.syncKey || '',
+                                    })
+                                )} 
                                 target="_blank" 
                                 rel="noreferrer" 
                                 className="flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 active:scale-95 text-emerald-700 px-3.5 py-1.5 rounded-xl text-xs font-black border border-emerald-200 shadow-xs transition-all"

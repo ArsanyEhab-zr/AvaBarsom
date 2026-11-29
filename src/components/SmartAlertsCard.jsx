@@ -12,6 +12,8 @@ import {
 import LogVisitationModal from './LogVisitationModal';
 import { getLocalDateString, isThursdayServiceClass } from '../utils/serviceWeek';
 import { getVisitationInfo } from '../utils/visitationTypes';
+import { buildWhatsAppLink, resolvePrimaryContactPhone } from '../utils/contactLinks';
+import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import {
     getCanonicalActiveChildren,
     getConfiguredValidSyncKeys,
@@ -79,13 +81,19 @@ export default function SmartAlertsCard({ activeClassKey = null, customSyncKey =
     };
 
     const getWhatsAppUrl = (child, alertType) => {
-        const phone = String(getChildPhone(child)).replace(/\D/g, '').replace(/^0+/, '');
-        if (!phone) return null;
-        const firstName = child.name ? child.name.split(' ')[0] : 'مخدومنا الغالي';
-        const msg = alertType === 'absence'
-            ? `سلام يا ${firstName}.. وحشتنا جداً في الكنيسة وافتقدناك في الخدمة، طمنا عليك!`
-            : `سلام ونعمة يا ${firstName}.. بنحب نطمن عليك ونشوف أخبارك إيه، ربنا يباركك!`;
-        return `https://api.whatsapp.com/send?phone=20${phone}&text=${encodeURIComponent(msg)}`;
+        const contact = resolvePrimaryContactPhone(child);
+        const fallbackPhone = getChildPhone(child);
+        const target = contact.hasPhone ? contact : fallbackPhone;
+        if (!target) return null;
+        const templateType = alertType === 'absence' ? 'absence_alert' : 'visitation';
+        const msg = buildSmartWhatsAppMessage(templateType, {
+            person: child,
+            recipientType: 'child',
+            contactOwner: contact.contactOwner,
+            className: child.osraName || child.className || child.syncKey || '',
+            alertType: alertType === 'absence' ? 'ABSENCE' : 'VISITATION',
+        });
+        return buildWhatsAppLink(target, msg) || null;
     };
 
     const parseDateToMs = (val) => {

@@ -6,6 +6,8 @@ import { db } from '../db/database.js';
 import { dispatchNativeAppNotification, triggerIncomingMessageNotification } from './pwaNotificationService.js';
 import { inferStageFromClass } from './notificationScopeEngine.js';
 import { getScopedStorageKey } from './tenantConfig.js';
+import { buildSmartWhatsAppMessage } from './arabicMessaging.js';
+import { resolvePrimaryContactPhone } from './contactLinks.js';
 
 export const MESSAGE_DEFAULT_LINK_LABEL = 'فتح الرابط المرفق';
 
@@ -238,13 +240,10 @@ export function normalizeEgyptPhoneForWhatsapp(phone = '') {
 }
 
 /**
- * تنسيق نص رسالة الواتساب متضمناً اسم المستلم والنص والوسائط والرابط (بدون إيموجي)
+ * تنسيق نص رسالة الواتساب متضمناً النداء الذكي حسب النوع والدور والنص والوسائط والرابط (بدون إيموجي)
  */
-export function formatBroadcastWhatsappText(message = {}, recipientName = '') {
+export function formatBroadcastWhatsappText(message = {}, recipient = '') {
     const lines = [];
-    if (recipientName) {
-        lines.push(`سلام ونعمة يا ${recipientName}،`);
-    }
     if (message.title) {
         lines.push(`*${String(message.title).trim()}*`);
     }
@@ -264,7 +263,30 @@ export function formatBroadcastWhatsappText(message = {}, recipientName = '') {
     if (message.targetLabel) {
         lines.push(`— ${message.targetLabel}`);
     }
-    return lines.filter(Boolean).join('\n\n');
+    const baseBody = lines.filter(Boolean).join('\n\n');
+    if (!recipient) return baseBody;
+
+    if (typeof recipient === 'object') {
+        const targetType =
+            recipient.recipientType ||
+            (message.targetType === 'servants' ? 'servant' : 'child');
+        return buildSmartWhatsAppMessage('broadcast', {
+            person: recipient.person || recipient,
+            recipientType: targetType,
+            contactOwner: recipient.contactOwner || '',
+            className: recipient.className || recipient.subtitle || '',
+            customBody: baseBody,
+        });
+    }
+
+    const recipientName = String(recipient || '').trim();
+    if (!recipientName) return baseBody;
+    return buildSmartWhatsAppMessage('broadcast', {
+        person: { name: recipientName },
+        recipientType: message.targetType === 'servants' ? 'servant' : 'child',
+        contactOwner: message.targetType === 'servants' ? 'servant' : 'child',
+        customBody: baseBody,
+    });
 }
 
 export function buildWhatsappDirectLink(phone, text) {
@@ -474,7 +496,13 @@ export function resolveTargetRecipients({
                     id: s.id || norm,
                     name: s.name || 'خادم',
                     subtitle: s.assignedOsra || s.osraName || s.role || s.syncKey || '',
-                    phone
+                    phone,
+                    recipientType: 'servant',
+                    gender: s.gender || '',
+                    role: s.role || '',
+                    className: s.assignedOsra || s.osraName || s.syncKey || '',
+                    contactOwner: 'servant',
+                    person: s,
                 };
             })
             .filter(Boolean);
@@ -490,21 +518,17 @@ export function resolveTargetRecipients({
     });
 
     return activeKids.map((c) => {
-        const primaryPhone =
-            (c.whatsappTarget === 'child' && c.childPhone) ||
-            (c.whatsappTarget === 'father' && c.fatherPhone) ||
-            (c.whatsappTarget === 'mother' && c.motherPhone) ||
-            c.whatsapp ||
-            c.childPhone ||
-            c.motherPhone ||
-            c.fatherPhone ||
-            c.phone ||
-            '';
+        const contact = resolvePrimaryContactPhone(c);
         return {
             id: c.id,
             name: c.name || 'مخدوم',
             subtitle: c.osraName || c.syncKey || '',
-            phone: String(primaryPhone || '').trim()
+            phone: contact.hasPhone ? contact.rawDisplay : '',
+            recipientType: 'child',
+            gender: c.gender || '',
+            className: c.osraName || c.className || c.syncKey || '',
+            contactOwner: contact.contactOwner,
+            person: c,
         };
     }).filter((r) => Boolean(r.phone));
 }
