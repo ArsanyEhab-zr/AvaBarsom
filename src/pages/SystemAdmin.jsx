@@ -1,5 +1,5 @@
 /* eslint-disable no-unused-vars */
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { uploadImageToCloudinary, uploadImageWithFallback } from '../utils/cloudinary';
@@ -9,7 +9,7 @@ import {
     Layers, PlusCircle, FileText, UserCircle, Loader2, BookOpen, X,
     MessageCircle, CheckCircle, XCircle, Clock, WifiOff, Edit3,
     Sparkles, Calendar, Upload, ExternalLink, Plus, Tag, FolderOpen,
-    Copy, RefreshCw, RotateCcw
+    Copy, RefreshCw, RotateCcw, AlertTriangle, ChevronDown, ChevronUp, SlidersHorizontal
 } from 'lucide-react';
 
 // استدعاءات الفايربيز وقاعدة البيانات
@@ -231,16 +231,37 @@ const getSettings = () => {
     return defaults;
 };
 
+const buildComparableStructureSnapshot = (settingsObj = {}) => {
+    try {
+        return JSON.stringify({
+            services: settingsObj?.services || [],
+            servants: settingsObj?.servants || [],
+            adminPass: settingsObj?.adminPass || '',
+            deletePass: settingsObj?.deletePass || ''
+        });
+    } catch {
+        return '';
+    }
+};
+
 export default function SystemAdmin() {
     const { goBack } = useSmartNavigation();
     const navigate = useNavigate();
-    const [appSettings, setAppSettings] = useState(getSettings());
+    const [initialSnapshot] = useState(() => getSettings());
+    const [appSettings, setAppSettings] = useState(initialSnapshot);
     const [isAdminAuth, setIsAdminAuth] = useState(false);
     const [temporarySuperAdmin, setTemporarySuperAdmin] = useState(false);
     const [adminPasswordInput, setAdminPasswordInput] = useState("");
-    const [form, setForm] = useState(getSettings());
+    const [form, setForm] = useState(initialSnapshot);
     const [newServant, setNewServant] = useState({ name: '', role: 'خادم', email: '', phone: '', assignedOsra: '', syncKey: '', password: '', allowedClasses: [] });
     const [editingServant, setEditingServant] = useState(null);
+
+    // Phase 7: Compact Mobile UX + Active Single Class Editor + Unsaved-Changes Guard
+    const [isManualServantOpen, setIsManualServantOpen] = useState(true);
+    const [expandedServiceSettings, setExpandedServiceSettings] = useState({});
+    const [activeClassEditor, setActiveClassEditor] = useState(null); // { sId, oId }
+    const [saveToast, setSaveToast] = useState(null); // { type: 'success' | 'warning' | 'error', text: string }
+    const [unsavedExitPrompt, setUnsavedExitPrompt] = useState({ isOpen: false, action: null });
 
     const [curriculumModal, setCurriculumModal] = useState({ isOpen: false, sId: null, oId: null, osraName: '', syncKey: '' });
     const [curriculumForm, setCurriculumForm] = useState(EMPTY_CURRICULUM_ITEM);
@@ -352,6 +373,45 @@ export default function SystemAdmin() {
         if (isAdminAuth) autoFetchStructure();
     }, [isAdminAuth]);
 
+    const savedBaselineJson = useMemo(() => buildComparableStructureSnapshot(appSettings), [appSettings]);
+    const currentDraftJson = useMemo(() => buildComparableStructureSnapshot(form), [form]);
+    const hasUnsavedChanges = Boolean(savedBaselineJson && currentDraftJson && savedBaselineJson !== currentDraftJson);
+
+    const showSaveToast = useCallback((type, text) => {
+        setSaveToast({ type, text });
+    }, []);
+
+    useEffect(() => {
+        if (!saveToast) return undefined;
+        const timer = window.setTimeout(() => setSaveToast(null), 5000);
+        return () => window.clearTimeout(timer);
+    }, [saveToast]);
+
+    // Warn before closing/refreshing tab when there are unsaved edits
+    useEffect(() => {
+        if (!hasUnsavedChanges) return undefined;
+        const handleBeforeUnload = (ev) => {
+            ev.preventDefault();
+            ev.returnValue = '';
+        };
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+    }, [hasUnsavedChanges]);
+
+    const handleDiscardDraftChanges = useCallback(() => {
+        setForm(JSON.parse(JSON.stringify(appSettings)));
+        setActiveClassEditor(null);
+        showSaveToast('warning', 'تم تجاهل التعديلات غير المحفوظة والعودة لآخر نسخة معتمدة.');
+    }, [appSettings, showSaveToast]);
+
+    const requestSafeExit = useCallback((exitFn) => {
+        if (!hasUnsavedChanges) {
+            exitFn();
+            return;
+        }
+        setUnsavedExitPrompt({ isOpen: true, action: exitFn });
+    }, [hasUnsavedChanges]);
+
     const updateSettings = async (newSettings) => {
         const sanitizedServices = sanitizeChurchServices(newSettings.services || [], []);
         const sanitizedServants = sanitizeAuthorizedServants(newSettings.servants || [], sanitizedServices, {
@@ -366,6 +426,9 @@ export default function SystemAdmin() {
         setForm(hydratedSettings);
 
         writeScopedStorage('appSettings', JSON.stringify(hydratedSettings));
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            window.dispatchEvent(new Event('church-settings-updated'));
+        }
         const nowIso = new Date().toISOString();
         if (db?.appSettings) {
             await db.appSettings.put({
@@ -378,16 +441,14 @@ export default function SystemAdmin() {
         await syncAllServicesCurriculaToDb(hydratedSettings.services);
 
         if (!firestore) {
-            alert("تم حفظ هيكل الخدمات والمناهج بنجاح!");
-            goBack('/');
-            return;
+            showSaveToast('success', 'تم حفظ واعتماد الهيكل والمناهج بنجاح');
+            return true;
         }
 
         if (!navigator.onLine) {
             writeScopedStorage('pendingStructureSync', 'true');
-            alert("تم الحفظ على الموبايل فقط (أوفلاين). سيتم الرفع للسحابة تلقائياً فور عودة الإنترنت!");
-            goBack('/');
-            return;
+            showSaveToast('warning', 'تم الحفظ محلياً (أوفلاين) — سيتم الرفع للسحابة تلقائياً فور عودة الإنترنت');
+            return true;
         }
 
         setIsSavingToCloud(true);
@@ -406,12 +467,13 @@ export default function SystemAdmin() {
             }, { merge: true });
             removeScopedStorage('pendingStructureSync');
             logActivity('SAVE_STRUCTURE', `حفظ هيكل الخدمة (${cleanServices.length} خدمة، ${cleanServants.length} خادم) ورفعه للسحابة`);
-            alert("تم حفظ هيكل الخدمات والمناهج ورفعه للسحابة بنجاح!");
-            goBack('/');
+            showSaveToast('success', 'تم حفظ واعتماد الهيكل والمناهج بنجاح');
+            return true;
         } catch (e) {
             console.error("Firebase Save Error:", e);
             writeScopedStorage('pendingStructureSync', 'true');
-            alert("فشل الرفع للسحابة: " + (e.message || "تأكد من إعدادات فايربيز"));
+            showSaveToast('error', `فشل الرفع للسحابة: ${e.message || 'تأكد من الاتصال بالإنترنت'}`);
+            return false;
         } finally {
             setIsSavingToCloud(false);
         }
@@ -419,7 +481,7 @@ export default function SystemAdmin() {
 
     const handleSave = (e) => {
         e.preventDefault();
-        updateSettings(form);
+        void updateSettings(form);
     };
 
     const visibleServices = form.services?.filter(service => {
@@ -520,6 +582,7 @@ export default function SystemAdmin() {
             return s;
         });
         setForm({ ...form, services: updatedServices });
+        setActiveClassEditor({ sId: serviceId, oId: newOsra.id });
     };
 
     const handleUpdateOsra = (serviceId, osraId, field, value) => {
@@ -1100,7 +1163,7 @@ export default function SystemAdmin() {
                         <div className="flex items-center gap-3 min-w-0">
                             <button
                                 type="button"
-                                onClick={() => goBack('/')}
+                                onClick={() => requestSafeExit(() => goBack('/'))}
                                 aria-label="الرجوع للخلف"
                                 className="w-11 h-11 bg-white/15 hover:bg-white/25 border border-amber-300/30 rounded-2xl flex items-center justify-center transition-all shrink-0 cursor-pointer"
                             >
@@ -1170,7 +1233,225 @@ export default function SystemAdmin() {
                 </div>
             </header>
 
-            <main className="p-4 max-w-6xl mx-auto mt-4 space-y-7">
+            <main className="p-3.5 sm:p-4 max-w-6xl mx-auto mt-3 space-y-5">
+
+                {/* ─── Sticky Glowing Unsaved-Changes Alert Bar ─── */}
+                {hasUnsavedChanges && (
+                    <div
+                        role="alert"
+                        className="sticky top-2 z-30 rounded-2xl border-2 border-amber-400 bg-gradient-to-l from-[#FFF8E6] via-[#FEF3C7] to-[#FFFBEB] p-3.5 shadow-xl shadow-amber-500/20 ring-2 ring-amber-400/50 animate-card-enter"
+                    >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                                <span className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-md animate-pulse">
+                                    <AlertTriangle size={18} />
+                                </span>
+                                <p className="text-xs sm:text-sm font-black text-[#78350F] leading-snug">
+                                    تنبيه: لديك تعديلات غير محفوظة — اضغط على &quot;حفظ واعتماد التحديث&quot; قبل الخروج
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                    type="button"
+                                    disabled={isSavingToCloud}
+                                    onClick={() => updateSettings(form)}
+                                    className="flex-1 sm:flex-none min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-[#F4D078] text-xs font-black inline-flex items-center justify-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                                >
+                                    {isSavingToCloud ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                                    <span>حفظ واعتماد التحديث الآن</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={isSavingToCloud}
+                                    onClick={handleDiscardDraftChanges}
+                                    className="min-h-[40px] px-3 py-2 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-black inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                    <RotateCcw size={13} />
+                                    <span>تجاهل التعديلات</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* ─── Inline Save Toast Feedback (stays on page — never redirects) ─── */}
+                {saveToast && (
+                    <div
+                        role="status"
+                        className={`rounded-2xl border-2 p-3.5 shadow-md flex items-center justify-between gap-2.5 animate-card-enter ${
+                            saveToast.type === 'error'
+                                ? 'bg-rose-50 border-rose-300 text-rose-900'
+                                : saveToast.type === 'warning'
+                                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                                    : 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                        }`}
+                    >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                            {saveToast.type === 'error' ? (
+                                <XCircle size={18} className="text-rose-600 shrink-0" />
+                            ) : saveToast.type === 'warning' ? (
+                                <AlertTriangle size={18} className="text-amber-600 shrink-0" />
+                            ) : (
+                                <CheckCircle size={18} className="text-emerald-600 shrink-0" />
+                            )}
+                            <span className="text-xs sm:text-sm font-black leading-snug">{saveToast.text}</span>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setSaveToast(null)}
+                            aria-label="إغلاق الإشعار"
+                            className="w-7 h-7 rounded-full bg-black/5 hover:bg-black/10 flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                            <X size={14} />
+                        </button>
+                    </div>
+                )}
+
+                {/* ─── TOP SECTION: إضافة خادم يدوي (Compact Collapsible Card at the Very Top) ─── */}
+                {isSuperAdmin && (
+                    <section className="coptic-card shimmer-gold-border rounded-3xl border border-[#DFC48F] overflow-hidden shadow-sm animate-card-enter">
+                        <button
+                            type="button"
+                            onClick={() => setIsManualServantOpen((prev) => !prev)}
+                            className="w-full px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 text-right bg-gradient-to-l from-[#FAF3E3] to-[#FFFDF9] hover:bg-[#F5E9CE]/70 transition-colors cursor-pointer"
+                            aria-expanded={isManualServantOpen}
+                        >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <span className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#162447] to-[#8C621E] text-amber-200 flex items-center justify-center shrink-0 shadow-xs">
+                                    <UserPlus size={18} />
+                                </span>
+                                <div className="min-w-0">
+                                    <h3 className="font-calligraphic text-lg sm:text-xl font-bold text-[#1B2A59] leading-tight">
+                                        إضافة خادم يدوي
+                                    </h3>
+                                    <p className="text-[11px] font-bold text-[#7A5617] truncate">
+                                        إضافة وتفعيل خادم أو أمين أسرة أو أمين مرحلة فوراً وربط مفتاح الدخول
+                                    </p>
+                                </div>
+                            </div>
+                            <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-black bg-[#1B2A59] text-amber-200 shrink-0">
+                                <span>{isManualServantOpen ? 'طي النموذج' : 'إضافة خادم'}</span>
+                                {isManualServantOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                            </span>
+                        </button>
+
+                        {isManualServantOpen && (
+                            <div className="p-4 sm:p-5 border-t border-[#E7D4AF] bg-[#FFFDF9] space-y-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                                    <select
+                                        value={newServant.role || ''}
+                                        onChange={e => {
+                                            const selectedRole = e.target.value;
+                                            if (selectedRole === 'كاهن' || selectedRole === 'أدمن مساعد') {
+                                                setNewServant({ ...newServant, role: selectedRole, assignedOsra: 'كل الأسر (صلاحية كاملة)', syncKey: 'MASTER_ACCESS' });
+                                            } else {
+                                                setNewServant({ ...newServant, role: selectedRole, assignedOsra: '', syncKey: '' });
+                                            }
+                                        }}
+                                        className="coptic-cream-input min-h-[42px] px-3 py-2 rounded-xl font-bold text-xs sm:text-sm"
+                                    >
+                                        <option value="خادم">خادم عادي</option>
+                                        <option value="تاسوني">تاسوني</option>
+                                        <option value="أمين أسرة">أمين أسرة</option>
+                                        <option value="أمين مرحلة">أمين مرحلة</option>
+                                        <option value="كاهن">أب كاهن</option>
+                                        <option value="أدمن مساعد">أدمن مساعد</option>
+                                    </select>
+
+                                    <input
+                                        type="text"
+                                        placeholder="اسم الخادم..."
+                                        value={newServant.name || ''}
+                                        onChange={e => setNewServant({ ...newServant, name: e.target.value })}
+                                        className="coptic-cream-input min-h-[42px] px-3 py-2 rounded-xl font-bold text-xs sm:text-sm"
+                                    />
+
+                                    <input
+                                        type="tel"
+                                        placeholder="رقم التليفون (للدخول)..."
+                                        value={newServant.phone || ''}
+                                        onChange={e => setNewServant({ ...newServant, phone: e.target.value })}
+                                        className="coptic-cream-input min-h-[42px] px-3 py-2 rounded-xl font-bold text-xs sm:text-sm text-left"
+                                        dir="ltr"
+                                    />
+
+                                    <select
+                                        value={newServant.assignedOsra || ''}
+                                        disabled={newServant.role === 'كاهن' || newServant.role === 'أدمن مساعد' || newServant.role === 'أمين مرحلة'}
+                                        onChange={e => {
+                                            const selectedOsraName = e.target.value;
+                                            let matchedSyncKey = '';
+                                            form.services?.forEach(service => {
+                                                const foundOsra = service.osras.find(o => o.name === selectedOsraName);
+                                                if (foundOsra) matchedSyncKey = foundOsra.syncKey;
+                                            });
+                                            setNewServant({ ...newServant, assignedOsra: selectedOsraName, syncKey: matchedSyncKey });
+                                        }}
+                                        className={`coptic-cream-input min-h-[42px] px-3 py-2 rounded-xl font-bold text-xs sm:text-sm ${newServant.role === 'كاهن' || newServant.role === 'أدمن مساعد' || newServant.role === 'أمين مرحلة' ? 'opacity-75 cursor-not-allowed' : ''}`}
+                                    >
+                                        {newServant.role === 'كاهن' || newServant.role === 'أدمن مساعد' ? (
+                                            <option value="كل الأسر (صلاحية كاملة)">كل الأسر (صلاحية كاملة)</option>
+                                        ) : newServant.role === 'أمين مرحلة' ? (
+                                            <option value="قطاع مخصص">قطاع مخصص (عدة فصول)</option>
+                                        ) : (
+                                            <>
+                                                <option value="">اختر الأسرة / الفصل...</option>
+                                                {allOsrasNames.map((name, i) => <option key={i} value={name}>{name}</option>)}
+                                            </>
+                                        )}
+                                    </select>
+
+                                    <input
+                                        type="text"
+                                        placeholder="مفتاح الكلاود..."
+                                        value={newServant.syncKey || ''}
+                                        readOnly
+                                        className={`px-3 py-2 min-h-[42px] rounded-xl border font-black text-xs sm:text-sm text-left cursor-not-allowed ${newServant.syncKey === 'MASTER_ACCESS' || newServant.syncKey === 'STAGE_ADMIN' ? 'bg-amber-100 border-amber-400 text-amber-900 shadow-inner' : 'bg-[#EFE0C2]/60 border-[#DFC48F] text-[#6E5329]'}`}
+                                        dir="ltr"
+                                    />
+
+                                    <button
+                                        type="button"
+                                        onClick={handleAddServant}
+                                        className="min-h-[42px] bg-gradient-to-r from-[#162447] to-[#1B2A59] text-amber-200 px-4 py-2 rounded-xl font-black text-xs sm:text-sm shadow-sm hover:brightness-110 flex justify-center items-center gap-1.5 cursor-pointer"
+                                    >
+                                        <UserPlus size={16} />
+                                        <span>إضافة الخادم يدوياً</span>
+                                    </button>
+                                </div>
+
+                                {newServant.role === 'أمين مرحلة' && (
+                                    <div className="p-3.5 rounded-2xl border border-[#DFC48F] bg-[#FAF4E8]/70">
+                                        <label className="block text-xs font-black text-[#1B2A59] mb-2.5">اختر الفصول المسموح بها لأمين المرحلة:</label>
+                                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+                                            {form.services?.flatMap(s => s.osras).map((osra) => (
+                                                <label key={osra.id} className="flex items-center gap-2 p-2 rounded-xl bg-white hover:bg-[#FAF3E3] border border-[#E7D4AF]/80 cursor-pointer transition-colors">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={(newServant.allowedClasses || []).includes(osra.syncKey)}
+                                                        onChange={(e) => {
+                                                            const current = new Set(newServant.allowedClasses || []);
+                                                            if (e.target.checked) current.add(osra.syncKey);
+                                                            else current.delete(osra.syncKey);
+                                                            setNewServant({
+                                                                ...newServant,
+                                                                allowedClasses: Array.from(current),
+                                                                assignedOsra: 'قطاع مخصص',
+                                                                syncKey: 'STAGE_ADMIN'
+                                                            });
+                                                        }}
+                                                        className="w-4 h-4 text-[#1B2A59] rounded"
+                                                    />
+                                                    <span className="text-xs font-bold text-[#1B2A59] truncate">{osra.name}</span>
+                                                </label>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </section>
+                )}
 
                 {/* شريط تأكيد قبول وتفعيل الخادم + إرسال رسالة القبول على واتساب */}
                 {newlyApprovedServant && (() => {
@@ -1324,42 +1605,20 @@ export default function SystemAdmin() {
                                     0
                                 );
 
+                                const isSvcSettingsOpen = Boolean(expandedServiceSettings[service.id]);
+                                const visibleOsrasInService = (service.osras || []).filter(
+                                    (o) => isSuperAdmin || isPriest || o.syncKey === currentSyncKey
+                                );
+
                                 return (
                                     <div
                                         key={service.id}
-                                        style={{ animationDelay: `${Math.min(sIndex * 70, 350)}ms` }}
-                                        className="bg-[#FAF3E3]/80 border-2 border-[#DFC48F] rounded-[2rem] p-5 relative shadow-sm animate-card-enter"
+                                        className="bg-[#FAF3E3]/85 border-2 border-[#DFC48F] rounded-3xl p-4 sm:p-5 relative shadow-sm"
                                     >
-                                        {isSuperAdmin && (
-                                            <button
-                                                type="button"
-                                                onClick={() => handleDeleteService(service.id)}
-                                                aria-label="حذف الخدمة"
-                                                className="absolute top-4 left-4 w-10 h-10 text-rose-500 hover:text-white hover:bg-rose-600 bg-[#FFFDF7] border border-rose-200 rounded-full flex items-center justify-center shadow-sm transition-colors cursor-pointer"
-                                            >
-                                                <Trash2 size={16} />
-                                            </button>
-                                        )}
-
-                                        {/* Service Header Banner Strip */}
-                                        <div className="flex flex-wrap items-center gap-2 mb-4 pl-12">
-                                            <span className="inline-flex items-center gap-1.5 text-xs font-black bg-[#1B2A59] text-amber-200 px-3 py-1 rounded-full">
-                                                <Calendar size={13} />
-                                                {service.scheduleLabel || effectiveSvcLabel}
-                                            </span>
-                                            <span className="inline-flex items-center gap-1 text-xs font-bold bg-[#EFE0C2] text-[#7A5617] border border-[#DFC48F] px-3 py-1 rounded-full">
-                                                <Users size={13} />
-                                                {(service.osras || []).length} فصول / أسر
-                                            </span>
-                                            <span className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100/90 text-emerald-900 border border-emerald-300 px-3 py-1 rounded-full">
-                                                <BookOpen size={13} />
-                                                {serviceCurriculaCount} مناهج
-                                            </span>
-                                        </div>
-
-                                        <div className="flex flex-col md:flex-row gap-4 mb-6">
-                                            <div className="flex flex-col items-center gap-1.5 shrink-0">
-                                                <div className="w-20 h-20 rounded-2xl bg-[#FFFDF7] border-2 border-[#C89B3C] p-1 shadow-sm flex items-center justify-center overflow-hidden relative group cursor-pointer">
+                                        {/* Compact Service Header Bar */}
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-3.5">
+                                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                                <div className="w-11 h-11 rounded-2xl bg-[#FFFDF7] border-2 border-[#C89B3C] p-1 shadow-xs flex items-center justify-center overflow-hidden shrink-0">
                                                     <img
                                                         src={resolveOsraLogoUrl(null, service)}
                                                         onError={(e) => {
@@ -1369,274 +1628,217 @@ export default function SystemAdmin() {
                                                         className="w-full h-full object-contain rounded-xl"
                                                         alt="لوجو الخدمة"
                                                     />
-                                                    {isSuperAdmin && (
-                                                        <>
-                                                            <div className="absolute inset-0 bg-[#1B2A59]/70 hidden group-hover:flex items-center justify-center text-amber-200 text-[10px] font-bold text-center">تغيير الشعار</div>
-                                                            <input type="file" accept="image/*" onChange={(e) => handleImageUpload(e, 'service', service.id)} className="absolute inset-0 opacity-0 cursor-pointer" />
-                                                        </>
-                                                    )}
-                                                    {isUploadingImage && (
-                                                        <div className="absolute inset-0 bg-[#FFFDF7]/80 flex items-center justify-center">
-                                                            <Loader2 size={20} className="animate-spin text-[#8C621E]" />
-                                                        </div>
-                                                    )}
                                                 </div>
-                                                {isSuperAdmin && hasCustomOsraLogo(service) && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleResetOsraLogo(service.id, null)}
-                                                        className="text-[10px] font-black text-[#7A5617] hover:text-rose-700 bg-[#FFFDF7] border border-[#DFC48F] px-2 py-1 rounded-lg flex items-center gap-1 transition-colors cursor-pointer"
-                                                        title="استعادة لوجو الكنيسة الافتراضي"
-                                                    >
-                                                        <RotateCcw size={10} />
-                                                        <span>استعادة لوجو الكنيسة الافتراضي</span>
-                                                    </button>
-                                                )}
-                                            </div>
-                                            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                                <div>
-                                                    <label className="block text-xs font-black text-[#6E5329] mb-1">اسم الخدمة / المجموعة</label>
-                                                    <input
-                                                        type="text"
-                                                        value={service.name || ''}
-                                                        readOnly={!isSuperAdmin}
-                                                        onChange={e => handleUpdateService(service.id, 'name', e.target.value)}
-                                                        className="coptic-cream-input w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl font-black text-base"
-                                                        required
-                                                    />
-                                                </div>
-                                                <div>
-                                                    <label className="block text-xs font-black text-[#6E5329] mb-1">الأب الكاهن المسئول</label>
-                                                    <input
-                                                        type="text"
-                                                        value={service.priest || ''}
-                                                        readOnly={!isSuperAdmin}
-                                                        onChange={e => handleUpdateService(service.id, 'priest', e.target.value)}
-                                                        placeholder="أبونا..."
-                                                        className="coptic-cream-input w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl font-bold text-sm"
-                                                    />
+                                                <div className="min-w-0 flex-1">
+                                                    <h4 className="font-black text-sm sm:text-base text-[#1B2A59] leading-snug">
+                                                        {service.name || 'خدمة جديدة (اضغط إعدادات للتسمية)'}
+                                                    </h4>
+                                                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                                        <span className="inline-flex items-center gap-1 text-[10px] font-black bg-[#1B2A59] text-amber-200 px-2.5 py-0.5 rounded-full whitespace-nowrap">
+                                                            <Calendar size={10} className="shrink-0" />
+                                                            <span>{service.scheduleLabel || effectiveSvcLabel}</span>
+                                                        </span>
+                                                        <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-[#EFE0C2] text-[#7A5617] px-2 py-0.5 rounded-full whitespace-nowrap">
+                                                            <Users size={10} className="shrink-0" />
+                                                            <span>{visibleOsrasInService.length} فصل</span>
+                                                        </span>
+                                                        <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-emerald-100/90 text-emerald-900 px-2 py-0.5 rounded-full whitespace-nowrap">
+                                                            <BookOpen size={10} className="shrink-0" />
+                                                            <span>{serviceCurriculaCount} منهج</span>
+                                                        </span>
+                                                    </div>
                                                 </div>
                                             </div>
-                                        </div>
 
-                                        {/* Interactive Service-Level Schedule Day Picker */}
-                                        <div className="mb-5">
-                                            <ScheduleDayPicker
-                                                serviceDays={effectiveSvcDays}
-                                                liturgyDays={effectiveSvcLiturgyDays}
-                                                disabled={!isSuperAdmin}
-                                                onChange={(nextSched) => handleUpdateServiceSchedule(service.id, nextSched)}
-                                            />
-                                        </div>
-
-                                        {/* Inner Classes / Osras Box */}
-                                        <div className="bg-[#FFFDF7] rounded-[1.6rem] p-4 sm:p-5 border border-[#DFC48F] shadow-inner">
-                                            <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
-                                                <h4 className="font-calligraphic text-lg font-bold text-[#1B2A59] flex items-center gap-2">
-                                                    <Users size={18} className="text-[#A07123]" />
-                                                    <span>الأسر والفصول الدراسية</span>
-                                                </h4>
+                                            <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto justify-end">
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        setExpandedServiceSettings((prev) => ({
+                                                            ...prev,
+                                                            [service.id]: !prev[service.id]
+                                                        }))
+                                                    }
+                                                    className={`min-h-[36px] px-2.5 py-1.5 rounded-xl text-[11px] font-black inline-flex items-center gap-1 border transition-colors cursor-pointer ${
+                                                        isSvcSettingsOpen
+                                                            ? 'bg-[#1B2A59] text-amber-200 border-[#1B2A59]'
+                                                            : 'bg-[#FFFDF7] text-[#1B2A59] border-[#DFC48F] hover:border-[#8C621E]'
+                                                    }`}
+                                                >
+                                                    <SlidersHorizontal size={12} />
+                                                    <span>إعدادات الخدمة</span>
+                                                </button>
                                                 {(isSuperAdmin || isPriest) && (
                                                     <button
                                                         type="button"
                                                         onClick={() => handleAddOsra(service.id)}
-                                                        className="min-h-[40px] text-[#1B2A59] bg-[#EFE0C2] border border-[#DFC48F] px-3.5 py-1.5 rounded-xl font-black text-xs flex items-center gap-1.5 hover:bg-[#E7D4AF] transition-colors cursor-pointer"
+                                                        className="min-h-[36px] px-2.5 py-1.5 rounded-xl text-[11px] font-black bg-[#EFE0C2] hover:bg-[#E7D4AF] text-[#1B2A59] border border-[#DFC48F] inline-flex items-center gap-1 transition-colors cursor-pointer"
                                                     >
-                                                        <PlusCircle size={15} /> إضافة أسرة / فصل
+                                                        <PlusCircle size={13} />
+                                                        <span>فصل جديد</span>
+                                                    </button>
+                                                )}
+                                                {isSuperAdmin && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDeleteService(service.id)}
+                                                        aria-label="حذف الخدمة"
+                                                        title="حذف الخدمة"
+                                                        className="w-9 h-9 text-rose-500 hover:text-white hover:bg-rose-600 bg-[#FFFDF7] border border-rose-200 rounded-xl flex items-center justify-center transition-colors cursor-pointer"
+                                                    >
+                                                        <Trash2 size={14} />
                                                     </button>
                                                 )}
                                             </div>
+                                        </div>
 
-                                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                                                {service.osras.filter(o => isSuperAdmin || isPriest || o.syncKey === currentSyncKey).map((osra, oIdx) => {
-                                                    const osraSchedule = getClassScheduleConfig({ ...osra, serviceName: service.name }, osra.name || service.name, form);
-                                                    const osraCurriculaCount = getOsraCurricula(osra.syncKey, allDbCurricula, [{ ...osra, serviceName: service.name }]).length;
-                                                    const isCustomOsra = Boolean(osra.useCustomSchedule);
-                                                    const displayedOsraServiceDays = isCustomOsra && Array.isArray(osra.serviceDays) && osra.serviceDays.length > 0
-                                                        ? osra.serviceDays
-                                                        : effectiveSvcDays;
-                                                    const displayedOsraLiturgyDays = isCustomOsra && Array.isArray(osra.liturgyDays)
-                                                        ? osra.liturgyDays
-                                                        : effectiveSvcLiturgyDays;
-
-                                                    return (
-                                                        <div
-                                                            key={osra.id}
-                                                            style={{ animationDelay: `${Math.min(oIdx * 45, 300)}ms` }}
-                                                            className="bg-[#FAF3E3]/75 hover:bg-[#FFFDF7] border border-[#DFC48F] hover:border-[#C89B3C] rounded-2xl p-4 relative group transition-all duration-300 shadow-xs hover:shadow-md animate-card-enter"
-                                                        >
-                                                            {(isSuperAdmin || isPriest) && (
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => handleDeleteOsra(service.id, osra.id)}
-                                                                    aria-label="حذف الأسرة"
-                                                                    className="absolute top-2.5 left-2.5 w-8 h-8 rounded-full flex items-center justify-center text-rose-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                                                                >
-                                                                    <Trash2 size={15} />
-                                                                </button>
+                                        {/* Collapsible Service-Level Settings (Mounted ONLY when expanded -> 0 lag!) */}
+                                        {isSvcSettingsOpen && (
+                                            <div className="mb-4 p-3.5 sm:p-4 rounded-2xl bg-[#FFFDF9] border border-[#DFC48F] space-y-4 animate-card-enter">
+                                                <div className="flex flex-col sm:flex-row gap-3.5">
+                                                    <div className="flex flex-col items-center gap-1.5 shrink-0">
+                                                        <div className="w-16 h-16 rounded-2xl bg-[#FFFDF7] border-2 border-[#C89B3C] p-1 shadow-sm flex items-center justify-center overflow-hidden relative group cursor-pointer">
+                                                            <img
+                                                                src={resolveOsraLogoUrl(null, service)}
+                                                                onError={(e) => {
+                                                                    e.currentTarget.onerror = null;
+                                                                    e.currentTarget.src = DEFAULT_CHURCH_LOGO_PATH;
+                                                                }}
+                                                                className="w-full h-full object-contain rounded-xl"
+                                                                alt="لوجو الخدمة"
+                                                            />
+                                                            {isSuperAdmin && (
+                                                                <>
+                                                                    <div className="absolute inset-0 bg-[#1B2A59]/70 hidden group-hover:flex items-center justify-center text-amber-200 text-[10px] font-bold text-center">تغيير الشعار</div>
+                                                                    <input type="file" accept="image/*" onChange={(e) => handleImageUpload(e, 'service', service.id)} className="absolute inset-0 opacity-0 cursor-pointer" />
+                                                                </>
                                                             )}
-
-                                                            <div className="flex items-start gap-3 mb-3 pl-8">
-                                                                <div className="flex flex-col items-center gap-1 shrink-0">
-                                                                    <div className="w-13 h-13 rounded-2xl bg-[#FFFDF7] border-2 border-[#C89B3C]/70 flex items-center justify-center overflow-hidden relative cursor-pointer shadow-xs group/osralogo">
-                                                                        <img
-                                                                            src={resolveOsraLogoUrl(osra, service)}
-                                                                            width="52"
-                                                                            height="52"
-                                                                            loading="lazy"
-                                                                            onError={(e) => {
-                                                                                e.currentTarget.onerror = null;
-                                                                                e.currentTarget.src = DEFAULT_CHURCH_LOGO_PATH;
-                                                                            }}
-                                                                            className="w-full h-full object-contain p-0.5"
-                                                                            alt="لوجو الأسرة"
-                                                                        />
-                                                                        <div className="absolute inset-0 bg-[#1B2A59]/65 hidden group-hover/osralogo:flex items-center justify-center text-amber-200">
-                                                                            <ImagePlus size={15} />
-                                                                        </div>
-                                                                        <input type="file" accept="image/*" onChange={(e) => handleImageUpload(e, 'osra', service.id, osra.id)} className="absolute inset-0 opacity-0 cursor-pointer" title="رفع شعار مخصص للأسرة" />
-                                                                        {isUploadingImage && (
-                                                                            <div className="absolute inset-0 bg-[#FFFDF7]/85 flex items-center justify-center">
-                                                                                <Loader2 size={16} className="animate-spin text-[#8C621E]" />
-                                                                            </div>
-                                                                        )}
-                                                                    </div>
-                                                                    {hasCustomOsraLogo(osra) && (
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => handleResetOsraLogo(service.id, osra.id)}
-                                                                            className="text-[9px] font-black text-[#7A5617] hover:text-rose-700 bg-[#FFFDF7] border border-[#DFC48F] px-1.5 py-0.5 rounded-md flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap"
-                                                                            title="استعادة لوجو الكنيسة الافتراضي"
-                                                                        >
-                                                                            <RotateCcw size={9} />
-                                                                            <span>استعادة لوجو الكنيسة الافتراضي</span>
-                                                                        </button>
-                                                                    )}
+                                                            {isUploadingImage && (
+                                                                <div className="absolute inset-0 bg-[#FFFDF7]/80 flex items-center justify-center">
+                                                                    <Loader2 size={18} className="animate-spin text-[#8C621E]" />
                                                                 </div>
-                                                                <div className="flex-1 min-w-0 space-y-1.5">
-                                                                    <input
-                                                                        type="text"
-                                                                        value={osra.name || ''}
-                                                                        onChange={e => handleUpdateOsra(service.id, osra.id, 'name', e.target.value)}
-                                                                        className="coptic-cream-input w-full px-3 py-1.5 rounded-xl font-black text-sm"
-                                                                        placeholder="اسم الأسرة أو الفصل"
-                                                                    />
-                                                                    <input
-                                                                        type="text"
-                                                                        placeholder="أمين الأسرة / المسئول..."
-                                                                        value={osra.amin || ''}
-                                                                        onChange={e => handleUpdateOsra(service.id, osra.id, 'amin', e.target.value)}
-                                                                        className="w-full px-2 py-1 bg-transparent border-b border-[#DFC48F] focus:border-[#A07123] outline-none text-xs font-bold text-[#6E5329]"
-                                                                    />
-                                                                </div>
-                                                            </div>
+                                                            )}
+                                                        </div>
+                                                        {isSuperAdmin && hasCustomOsraLogo(service) && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleResetOsraLogo(service.id, null)}
+                                                                className="text-[10px] font-black text-[#7A5617] hover:text-rose-700 bg-[#FFFDF7] border border-[#DFC48F] px-2 py-0.5 rounded-lg flex items-center gap-1 cursor-pointer"
+                                                            >
+                                                                <RotateCcw size={10} />
+                                                                <span>استعادة اللوجو</span>
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                    <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                        <div>
+                                                            <label className="block text-xs font-black text-[#6E5329] mb-1">اسم الخدمة / المجموعة</label>
+                                                            <input
+                                                                type="text"
+                                                                value={service.name || ''}
+                                                                readOnly={!isSuperAdmin}
+                                                                onChange={e => handleUpdateService(service.id, 'name', e.target.value)}
+                                                                className="coptic-cream-input w-full min-h-[42px] px-3 py-2 rounded-xl font-black text-sm"
+                                                                required
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-xs font-black text-[#6E5329] mb-1">الأب الكاهن المسئول</label>
+                                                            <input
+                                                                type="text"
+                                                                value={service.priest || ''}
+                                                                readOnly={!isSuperAdmin}
+                                                                onChange={e => handleUpdateService(service.id, 'priest', e.target.value)}
+                                                                placeholder="أبونا..."
+                                                                className="coptic-cream-input w-full min-h-[42px] px-3 py-2 rounded-xl font-bold text-sm"
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                </div>
 
-                                                            <div className="flex flex-wrap items-center gap-1.5 mb-3">
-                                                                <span className="text-[11px] font-black bg-[#EFE0C2] text-[#7A5617] border border-[#DFC48F] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1">
-                                                                    <Calendar size={11} /> {osraSchedule.shortBadge || osraSchedule.scheduleBadge}
-                                                                </span>
-                                                                {osra.syncKey && (
-                                                                    <span className="text-[11px] font-black bg-[#1B2A59]/10 text-[#1B2A59] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1" dir="ltr">
-                                                                        <Key size={11} /> {osra.syncKey}
-                                                                    </span>
-                                                                )}
-                                                                {(osra.osraKey || osra.secretKey) && (
-                                                                    <span className="text-[11px] font-black bg-amber-100 text-[#8C621E] border border-amber-300 px-2.5 py-0.5 rounded-full inline-flex items-center gap-1" dir="ltr">
-                                                                        <Lock size={10} /> {osra.osraKey || osra.secretKey}
-                                                                    </span>
-                                                                )}
-                                                            </div>
+                                                <ScheduleDayPicker
+                                                    serviceDays={effectiveSvcDays}
+                                                    liturgyDays={effectiveSvcLiturgyDays}
+                                                    disabled={!isSuperAdmin}
+                                                    onChange={(nextSched) => handleUpdateServiceSchedule(service.id, nextSched)}
+                                                />
+                                            </div>
+                                        )}
 
-                                                            <div className="mb-3">
-                                                                <ScheduleDayPicker
-                                                                    compact={true}
-                                                                    serviceDays={displayedOsraServiceDays}
-                                                                    liturgyDays={displayedOsraLiturgyDays}
-                                                                    useCustomSchedule={isCustomOsra}
-                                                                    disabled={!isSuperAdmin && !isPriest}
-                                                                    onToggleInheritance={(custom) => handleToggleOsraInheritance(service.id, osra.id, custom)}
-                                                                    onChange={(nextSched) => handleUpdateOsraSchedule(service.id, osra.id, { ...nextSched, useCustomSchedule: true })}
+                                        {/* Compact Multi-Column Horizontal Grid of Class Tiles (Lag-Free Mobile UX!) */}
+                                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                                            {visibleOsrasInService.map((osra) => {
+                                                const osraCurriculaCount = getOsraCurricula(osra.syncKey, allDbCurricula, [{ ...osra, serviceName: service.name }]).length;
+                                                const osraKeyBadge = osra.osraKey || osra.secretKey || osra.syncKey || '—';
+
+                                                return (
+                                                    <div
+                                                        key={osra.id}
+                                                        onClick={() => setActiveClassEditor({ sId: service.id, oId: osra.id })}
+                                                        role="button"
+                                                        tabIndex={0}
+                                                        onKeyDown={(e) => {
+                                                            if (e.key === 'Enter' || e.key === ' ') {
+                                                                e.preventDefault();
+                                                                setActiveClassEditor({ sId: service.id, oId: osra.id });
+                                                            }
+                                                        }}
+                                                        className="bg-[#FFFDF9] hover:bg-[#FFF9EB] border border-[#DFC48F] hover:border-[#C8942E] rounded-2xl p-3 flex flex-col justify-between gap-2.5 shadow-2xs hover:shadow-md transition-all cursor-pointer group min-w-0"
+                                                    >
+                                                        <div className="flex items-start gap-2 min-w-0">
+                                                            <div className="w-9 h-9 rounded-xl bg-[#FAF4E8] border border-[#DFC48F] flex items-center justify-center overflow-hidden shrink-0">
+                                                                <img
+                                                                    src={resolveOsraLogoUrl(osra, service)}
+                                                                    width="36"
+                                                                    height="36"
+                                                                    loading="lazy"
+                                                                    onError={(e) => {
+                                                                        e.currentTarget.onerror = null;
+                                                                        e.currentTarget.src = DEFAULT_CHURCH_LOGO_PATH;
+                                                                    }}
+                                                                    className="w-full h-full object-contain p-0.5"
+                                                                    alt={osra.name || 'لوجو الفصل'}
                                                                 />
                                                             </div>
-
-                                                            {/* مفتاح الأسرة الفريد (osraKey) مع النسخ السريع والتوليد */}
-                                                            <div className="mb-3 p-2.5 rounded-xl bg-[#FFFDF7] border border-[#DFC48F]">
-                                                                <div className="flex items-center justify-between gap-2 mb-1">
-                                                                    <label className="text-[11px] font-black text-[#1B2A59] flex items-center gap-1">
-                                                                        <Key size={12} className="text-[#8C621E]" />
-                                                                        <span>مفتاح الأسرة الفريد (لدخول الخدام)</span>
-                                                                    </label>
-                                                                    {copiedKeyId === String(osra.id) && (
-                                                                        <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                                                                            تم النسخ
-                                                                        </span>
-                                                                    )}
-                                                                </div>
-                                                                <div className="flex items-center gap-1.5">
-                                                                    <input
-                                                                        type="text"
-                                                                        value={osra.osraKey || osra.secretKey || ''}
-                                                                        readOnly={!isSuperAdmin && !isPriest}
-                                                                        onChange={(e) => handleUpdateOsraSecretKey(service.id, osra.id, e.target.value)}
-                                                                        placeholder="AB-CLS-01"
-                                                                        className="coptic-cream-input flex-1 min-w-0 min-h-[38px] px-2.5 py-1.5 rounded-xl font-black text-xs text-[#1B2A59] text-center tracking-wider"
-                                                                        dir="ltr"
-                                                                    />
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={() => handleCopyOsraKey(osra.osraKey || osra.secretKey || osra.syncKey, osra.id)}
-                                                                        className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-[#1B2A59] hover:bg-[#253A7A] text-amber-200 font-black text-[11px] flex items-center gap-1 transition-colors cursor-pointer shrink-0"
-                                                                        title="نسخ مفتاح الأسرة"
-                                                                    >
-                                                                        <Copy size={13} />
-                                                                        <span>نسخ</span>
-                                                                    </button>
-                                                                    {(isSuperAdmin || isPriest) && (
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => handleRegenerateOsraKey(service.id, osra.id, `${service.name} ${osra.name}`)}
-                                                                            className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-[#EFE0C2] hover:bg-[#E7D4AF] text-[#1B2A59] border border-[#DFC48F] font-black text-[11px] flex items-center gap-1 transition-colors cursor-pointer shrink-0"
-                                                                            title="توليد مفتاح فريد جديد للأسرة"
-                                                                        >
-                                                                            <RefreshCw size={13} />
-                                                                            <span>تجديد</span>
-                                                                        </button>
-                                                                    )}
-                                                                </div>
-                                                            </div>
-
-                                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
-                                                                <div>
-                                                                    <label className="block text-[11px] font-black text-[#6E5329] mb-1">مفتاح الكلاود</label>
-                                                                    <input
-                                                                        type="text"
-                                                                        value={osra.syncKey || ''}
-                                                                        readOnly={!isSuperAdmin && !isPriest}
-                                                                        onChange={e => handleUpdateOsra(service.id, osra.id, 'syncKey', e.target.value)}
-                                                                        className="coptic-cream-input w-full min-h-[44px] px-2.5 py-2 rounded-xl font-black text-xs text-[#1B2A59] text-center"
-                                                                        dir="ltr"
-                                                                        required
-                                                                    />
-                                                                </div>
-                                                                <div>
-                                                                    <label className="block text-[11px] font-black text-[#6E5329] mb-1">مناهج الأسرة المتعددة</label>
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={() => openCurriculumManager(service.id, osra.id, osra.name || 'الأسرة', osra.syncKey)}
-                                                                        className="w-full min-h-[44px] px-3 py-2 bg-gradient-to-r from-emerald-700 to-emerald-600 hover:from-emerald-600 hover:to-emerald-500 text-white border border-emerald-400/50 rounded-xl font-black text-xs flex items-center justify-center gap-1.5 shadow-sm hover:shadow-md transition-all cursor-pointer"
-                                                                    >
-                                                                        <BookOpen size={15} />
-                                                                        <span>إدارة مناهج الخدمة</span>
-                                                                        <span className="bg-amber-300 text-[#162447] text-[10px] font-black px-2 py-0.5 rounded-full tabular-nums">
-                                                                            {osraCurriculaCount}
-                                                                        </span>
-                                                                    </button>
-                                                                </div>
+                                                            <div className="min-w-0 flex-1">
+                                                                <h5 className="font-black text-xs sm:text-sm text-[#1B2A59] group-hover:text-[#9A6E1C] transition-colors leading-snug line-clamp-2">
+                                                                    {osra.name || 'فصل جديد'}
+                                                                </h5>
+                                                                {osra.amin && (
+                                                                    <p className="text-[10px] font-bold text-[#7A5617] truncate mt-0.5">
+                                                                        {osra.amin}
+                                                                    </p>
+                                                                )}
                                                             </div>
                                                         </div>
-                                                    );
-                                                })}
-                                            </div>
+
+                                                        <div className="flex flex-wrap items-center gap-1">
+                                                            <span
+                                                                className="text-[10px] font-black bg-[#FAF3E3] text-[#1B2A59] border border-[#E5D3AF] px-1.5 py-0.5 rounded-md truncate max-w-full"
+                                                                dir="ltr"
+                                                            >
+                                                                {osraKeyBadge}
+                                                            </span>
+                                                            <span className="inline-flex items-center gap-0.5 text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded-md">
+                                                                <BookOpen size={9} />
+                                                                <span>{osraCurriculaCount}</span>
+                                                            </span>
+                                                        </div>
+
+                                                        <button
+                                                            type="button"
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                setActiveClassEditor({ sId: service.id, oId: osra.id });
+                                                            }}
+                                                            className="w-full py-1.5 px-2 rounded-xl bg-[#FAF4E8] group-hover:bg-[#1B2A59] text-[#1B2A59] group-hover:text-[#F4D078] border border-[#DFC48F] group-hover:border-[#1B2A59] text-[11px] font-black inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                                                        >
+                                                            <Edit3 size={12} className="shrink-0" />
+                                                            <span>تعديل / المناهج</span>
+                                                        </button>
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
                                     </div>
                                 );
@@ -1693,113 +1895,17 @@ export default function SystemAdmin() {
                 </form>
 
                 {isSuperAdmin && (
-                    <div className="coptic-card shimmer-gold-border p-6 rounded-[2.25rem] mt-8 animate-card-enter">
-                        <div className="flex items-center gap-3 mb-6">
-                            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#1B2A59] to-[#8C621E] text-amber-200 flex items-center justify-center shadow-sm">
-                                <UserCircle size={24} />
-                            </div>
-                            <div>
-                                <h3 className="font-calligraphic text-2xl font-bold text-[#1B2A59]">إدارة الخدام والصلاحيات</h3>
-                                <p className="text-xs font-bold text-[#7A5617]">تعيين الخدام، الأمناء، وأمناء المراحل وربط مفاتيح المزامنة</p>
-                            </div>
-                        </div>
-
-                        <div className="bg-[#FAF3E3]/80 p-4 sm:p-5 rounded-3xl border border-[#DFC48F] mb-6">
-                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mb-3">
-                                <select
-                                    value={newServant.role || ''}
-                                    onChange={e => {
-                                        const selectedRole = e.target.value;
-                                        if (selectedRole === 'كاهن' || selectedRole === 'أدمن مساعد') {
-                                            setNewServant({ ...newServant, role: selectedRole, assignedOsra: 'كل الأسر (صلاحية كاملة)', syncKey: 'MASTER_ACCESS' });
-                                        } else {
-                                            setNewServant({ ...newServant, role: selectedRole, assignedOsra: '', syncKey: '' });
-                                        }
-                                    }}
-                                    className="coptic-cream-input min-h-[46px] p-3 rounded-xl font-bold text-sm"
-                                >
-                                    <option value="خادم">خادم عادي</option>
-                                    <option value="تاسوني">تاسوني</option>
-                                    <option value="أمين أسرة">أمين أسرة</option>
-                                    <option value="أمين مرحلة">أمين مرحلة</option>
-                                    <option value="كاهن">أب كاهن</option>
-                                    <option value="أدمن مساعد">أدمن مساعد</option>
-                                </select>
-
-                                <input type="text" placeholder="اسم الخادم..." value={newServant.name || ''} onChange={e => setNewServant({ ...newServant, name: e.target.value })} className="coptic-cream-input min-h-[46px] p-3 rounded-xl font-bold text-sm" />
-                                <input type="tel" placeholder="رقم التليفون (للدخول)..." value={newServant.phone || ''} onChange={e => setNewServant({ ...newServant, phone: e.target.value })} className="coptic-cream-input min-h-[46px] p-3 rounded-xl font-bold text-sm text-left" dir="ltr" />
-
-                                <select
-                                    value={newServant.assignedOsra || ''}
-                                    disabled={newServant.role === 'كاهن' || newServant.role === 'أدمن مساعد' || newServant.role === 'أمين مرحلة'}
-                                    onChange={e => {
-                                        const selectedOsraName = e.target.value;
-                                        let matchedSyncKey = '';
-                                        form.services?.forEach(service => {
-                                            const foundOsra = service.osras.find(o => o.name === selectedOsraName);
-                                            if (foundOsra) matchedSyncKey = foundOsra.syncKey;
-                                        });
-                                        setNewServant({ ...newServant, assignedOsra: selectedOsraName, syncKey: matchedSyncKey });
-                                    }}
-                                    className={`coptic-cream-input min-h-[46px] p-3 rounded-xl font-bold text-sm ${newServant.role === 'كاهن' || newServant.role === 'أدمن مساعد' || newServant.role === 'أمين مرحلة' ? 'opacity-75 cursor-not-allowed' : ''}`}
-                                >
-                                    {newServant.role === 'كاهن' || newServant.role === 'أدمن مساعد' ? (
-                                        <option value="كل الأسر (صلاحية كاملة)">كل الأسر (صلاحية كاملة)</option>
-                                    ) : newServant.role === 'أمين مرحلة' ? (
-                                        <option value="قطاع مخصص">قطاع مخصص (عدة فصول)</option>
-                                    ) : (
-                                        <>
-                                            <option value="">اختر الأسرة...</option>
-                                            {allOsrasNames.map((name, i) => <option key={i} value={name}>{name}</option>)}
-                                        </>
-                                    )}
-                                </select>
-
-                                <input
-                                    type="text"
-                                    placeholder="مفتاح الكلاود..."
-                                    value={newServant.syncKey || ''}
-                                    readOnly
-                                    className={`p-3 min-h-[46px] rounded-xl border font-black text-sm text-left cursor-not-allowed ${newServant.syncKey === 'MASTER_ACCESS' || newServant.syncKey === 'STAGE_ADMIN' ? 'bg-amber-100 border-amber-400 text-amber-900 shadow-inner' : 'bg-[#EFE0C2]/60 border-[#DFC48F] text-[#6E5329]'}`}
-                                    dir="ltr"
-                                />
-                            </div>
-
-                            {newServant.role === 'أمين مرحلة' && (
-                                <div className="mb-4 p-4 rounded-2xl border border-[#DFC48F] bg-[#FFFDF7]">
-                                    <label className="block text-sm font-black text-[#1B2A59] mb-3">اختر الفصول المسموح بها لأمين المرحلة:</label>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                                        {form.services?.flatMap(s => s.osras).map((osra) => (
-                                            <label key={osra.id} className="flex items-center gap-3 p-2.5 rounded-xl hover:bg-[#FAF3E3] border border-[#E7D4AF]/60 cursor-pointer transition-colors">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={(newServant.allowedClasses || []).includes(osra.syncKey)}
-                                                    onChange={(e) => {
-                                                        const current = new Set(newServant.allowedClasses || []);
-                                                        if (e.target.checked) current.add(osra.syncKey);
-                                                        else current.delete(osra.syncKey);
-                                                        setNewServant({
-                                                            ...newServant,
-                                                            allowedClasses: Array.from(current),
-                                                            assignedOsra: 'قطاع مخصص',
-                                                            syncKey: 'STAGE_ADMIN'
-                                                        });
-                                                    }}
-                                                    className="w-5 h-5 text-[#1B2A59] rounded-md"
-                                                />
-                                                <span className="text-sm font-bold text-[#1B2A59]">{osra.name}</span>
-                                            </label>
-                                        ))}
-                                    </div>
+                    <div className="coptic-card shimmer-gold-border p-5 sm:p-6 rounded-[2.25rem] mt-6 animate-card-enter">
+                        <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                            <div className="flex items-center gap-3">
+                                <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#1B2A59] to-[#8C621E] text-amber-200 flex items-center justify-center shadow-sm">
+                                    <UserCircle size={24} />
                                 </div>
-                            )}
-                            <button
-                                type="button"
-                                onClick={handleAddServant}
-                                className="w-full min-h-[48px] bg-gradient-to-r from-[#162447] to-[#1B2A59] text-amber-200 py-3 rounded-2xl font-black shadow-md hover:brightness-110 flex justify-center items-center gap-2 cursor-pointer"
-                            >
-                                <UserPlus size={18} /> إضافة الخادم يدوياً
-                            </button>
+                                <div>
+                                    <h3 className="font-calligraphic text-2xl font-bold text-[#1B2A59]">قائمة الخدام والصلاحيات المعتمدة</h3>
+                                    <p className="text-xs font-bold text-[#7A5617]">تعديل بيانات الخدام، إرسال رسائل التفعيل، أو إدارة الصلاحيات (نموذج الإضافة اليدوية بأعلى الصفحة)</p>
+                                </div>
+                            </div>
                         </div>
 
                         <div className="space-y-3">
@@ -1868,7 +1974,7 @@ export default function SystemAdmin() {
                                         onClick={() => {
                                             const target = activeOsra?.syncKey || curriculumModal.syncKey;
                                             setCurriculumModal({ isOpen: false, sId: null, oId: null, osraName: '', syncKey: '' });
-                                            navigate(`/curriculum?syncKey=${encodeURIComponent(target)}`);
+                                            requestSafeExit(() => navigate(`/curriculum?syncKey=${encodeURIComponent(target)}`));
                                         }}
                                         className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#C89B3C] hover:bg-[#b5892f] text-[#111B3A] font-black text-xs flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
                                     >
@@ -2100,6 +2206,307 @@ export default function SystemAdmin() {
                                     )}
                                 </div>
                             </form>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Single Focused Edit Class & Curricula Drawer/Modal (Mounts ONLY 1 class editor at a time -> 0 lag!) */}
+            {activeClassEditor && (() => {
+                const editService = (form.services || []).find((s) => s.id === activeClassEditor.sId);
+                const editOsra = editService?.osras?.find((o) => o.id === activeClassEditor.oId);
+                if (!editService || !editOsra) return null;
+
+                const fallbackSrv = getClassScheduleConfig(editService.osras?.[0]?.syncKey, editService.name, form);
+                const parentSvcDays = Array.isArray(editService.serviceDays) && editService.serviceDays.length > 0
+                    ? editService.serviceDays
+                    : fallbackSrv.serviceDays;
+                const parentLiturgyDays = Array.isArray(editService.liturgyDays)
+                    ? editService.liturgyDays
+                    : fallbackSrv.liturgyDays;
+                const isCustomOsra = Boolean(editOsra.useCustomSchedule);
+                const displayedServiceDays = isCustomOsra && Array.isArray(editOsra.serviceDays) && editOsra.serviceDays.length > 0
+                    ? editOsra.serviceDays
+                    : parentSvcDays;
+                const displayedLiturgyDays = isCustomOsra && Array.isArray(editOsra.liturgyDays)
+                    ? editOsra.liturgyDays
+                    : parentLiturgyDays;
+                const osraCurriculaCount = getOsraCurricula(editOsra.syncKey, allDbCurricula, [{ ...editOsra, serviceName: editService.name }]).length;
+
+                return (
+                    <div
+                        className="fixed inset-0 z-[115] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-[#162447]/65 backdrop-blur-xs animate-in fade-in"
+                        onClick={() => setActiveClassEditor(null)}
+                    >
+                        <div
+                            className="w-full max-w-xl bg-[#FFFDF9] border-2 border-[#C8942E]/60 rounded-t-[2rem] sm:rounded-[2rem] shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            {/* Modal Header */}
+                            <div
+                                className="px-5 py-4 text-white flex items-center justify-between gap-3 shrink-0"
+                                style={{ background: 'linear-gradient(135deg, #162447 0%, #1B2A59 65%, #8C621E 100%)' }}
+                            >
+                                <div className="min-w-0">
+                                    <span className="text-[10px] font-black text-amber-200 block truncate">
+                                        {editService.name || 'الخدمة'}
+                                    </span>
+                                    <h3 className="font-calligraphic text-xl font-bold text-[#FCE9B8] truncate">
+                                        تعديل فصل: {editOsra.name || 'فصل جديد'}
+                                    </h3>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setActiveClassEditor(null)}
+                                    aria-label="إغلاق نافذة التعديل"
+                                    className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                                >
+                                    <X size={18} />
+                                </button>
+                            </div>
+
+                            {/* Modal Body */}
+                            <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
+                                {/* Logo + Name + Amin */}
+                                <div className="flex items-start gap-3">
+                                    <div className="flex flex-col items-center gap-1 shrink-0">
+                                        <div className="w-16 h-16 rounded-2xl bg-[#FAF4E8] border-2 border-[#C89B3C]/70 flex items-center justify-center overflow-hidden relative cursor-pointer shadow-xs group/osralogo">
+                                            <img
+                                                src={resolveOsraLogoUrl(editOsra, editService)}
+                                                width="64"
+                                                height="64"
+                                                onError={(e) => {
+                                                    e.currentTarget.onerror = null;
+                                                    e.currentTarget.src = DEFAULT_CHURCH_LOGO_PATH;
+                                                }}
+                                                className="w-full h-full object-contain p-1"
+                                                alt="لوجو الأسرة"
+                                            />
+                                            <div className="absolute inset-0 bg-[#1B2A59]/65 hidden group-hover/osralogo:flex items-center justify-center text-amber-200">
+                                                <ImagePlus size={16} />
+                                            </div>
+                                            <input
+                                                type="file"
+                                                accept="image/*"
+                                                onChange={(e) => handleImageUpload(e, 'osra', editService.id, editOsra.id)}
+                                                className="absolute inset-0 opacity-0 cursor-pointer"
+                                                title="رفع شعار مخصص للأسرة"
+                                            />
+                                            {isUploadingImage && (
+                                                <div className="absolute inset-0 bg-[#FFFDF7]/85 flex items-center justify-center">
+                                                    <Loader2 size={18} className="animate-spin text-[#8C621E]" />
+                                                </div>
+                                            )}
+                                        </div>
+                                        {hasCustomOsraLogo(editOsra) && (
+                                            <button
+                                                type="button"
+                                                onClick={() => handleResetOsraLogo(editService.id, editOsra.id)}
+                                                className="text-[9px] font-black text-[#7A5617] hover:text-rose-700 bg-[#FFFDF7] border border-[#DFC48F] px-1.5 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                                            >
+                                                <RotateCcw size={9} />
+                                                <span>استعادة اللوجو</span>
+                                            </button>
+                                        )}
+                                    </div>
+                                    <div className="flex-1 min-w-0 space-y-2">
+                                        <div>
+                                            <label className="block text-[11px] font-black text-[#6E5329] mb-1">اسم الأسرة أو الفصل</label>
+                                            <input
+                                                type="text"
+                                                value={editOsra.name || ''}
+                                                onChange={(e) => handleUpdateOsra(editService.id, editOsra.id, 'name', e.target.value)}
+                                                className="coptic-cream-input w-full px-3 py-2 rounded-xl font-black text-sm"
+                                                placeholder="اسم الأسرة أو الفصل"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[11px] font-black text-[#6E5329] mb-1">أمين الأسرة / المسئول</label>
+                                            <input
+                                                type="text"
+                                                placeholder="أمين الأسرة / المسئول..."
+                                                value={editOsra.amin || ''}
+                                                onChange={(e) => handleUpdateOsra(editService.id, editOsra.id, 'amin', e.target.value)}
+                                                className="coptic-cream-input w-full px-3 py-2 rounded-xl text-xs font-bold text-[#1B2A59]"
+                                            />
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* Class Schedule Picker */}
+                                <ScheduleDayPicker
+                                    compact={true}
+                                    serviceDays={displayedServiceDays}
+                                    liturgyDays={displayedLiturgyDays}
+                                    useCustomSchedule={isCustomOsra}
+                                    disabled={!isSuperAdmin && !isPriest}
+                                    onToggleInheritance={(custom) => handleToggleOsraInheritance(editService.id, editOsra.id, custom)}
+                                    onChange={(nextSched) => handleUpdateOsraSchedule(editService.id, editOsra.id, { ...nextSched, useCustomSchedule: true })}
+                                />
+
+                                {/* Unique Osra Key */}
+                                <div className="p-3 rounded-2xl bg-[#FAF4E8] border border-[#DFC48F] space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <label className="text-[11px] font-black text-[#1B2A59] flex items-center gap-1">
+                                            <Key size={12} className="text-[#8C621E]" />
+                                            <span>مفتاح الأسرة الفريد (لدخول الخدام)</span>
+                                        </label>
+                                        {copiedKeyId === String(editOsra.id) && (
+                                            <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                                                تم النسخ
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                        <input
+                                            type="text"
+                                            value={editOsra.osraKey || editOsra.secretKey || ''}
+                                            readOnly={!isSuperAdmin && !isPriest}
+                                            onChange={(e) => handleUpdateOsraSecretKey(editService.id, editOsra.id, e.target.value)}
+                                            placeholder="AB-CLS-01"
+                                            className="coptic-cream-input flex-1 min-w-0 min-h-[38px] px-2.5 py-1.5 rounded-xl font-black text-xs text-[#1B2A59] text-center tracking-wider"
+                                            dir="ltr"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => handleCopyOsraKey(editOsra.osraKey || editOsra.secretKey || editOsra.syncKey, editOsra.id)}
+                                            className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1B2A59] hover:bg-[#253A7A] text-amber-200 font-black text-[11px] flex items-center gap-1 cursor-pointer shrink-0"
+                                        >
+                                            <Copy size={13} />
+                                            <span>نسخ</span>
+                                        </button>
+                                        {(isSuperAdmin || isPriest) && (
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRegenerateOsraKey(editService.id, editOsra.id, `${editService.name} ${editOsra.name}`)}
+                                                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#EFE0C2] hover:bg-[#E7D4AF] text-[#1B2A59] border border-[#DFC48F] font-black text-[11px] flex items-center gap-1 cursor-pointer shrink-0"
+                                            >
+                                                <RefreshCw size={13} />
+                                                <span>تجديد</span>
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* Cloud SyncKey + Curricula Button */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                                    <div>
+                                        <label className="block text-[11px] font-black text-[#6E5329] mb-1">مفتاح الكلاود</label>
+                                        <input
+                                            type="text"
+                                            value={editOsra.syncKey || ''}
+                                            readOnly={!isSuperAdmin && !isPriest}
+                                            onChange={(e) => handleUpdateOsra(editService.id, editOsra.id, 'syncKey', e.target.value)}
+                                            className="coptic-cream-input w-full min-h-[42px] px-2.5 py-2 rounded-xl font-black text-xs text-[#1B2A59] text-center"
+                                            dir="ltr"
+                                        />
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => openCurriculumManager(editService.id, editOsra.id, editOsra.name || 'الأسرة', editOsra.syncKey)}
+                                        className="w-full min-h-[42px] px-3 py-2 bg-gradient-to-r from-emerald-700 to-emerald-600 hover:from-emerald-600 hover:to-emerald-500 text-white border border-emerald-400/50 rounded-xl font-black text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                                    >
+                                        <BookOpen size={15} />
+                                        <span>إدارة مناهج الفصل</span>
+                                        <span className="bg-amber-300 text-[#162447] text-[10px] font-black px-2 py-0.5 rounded-full tabular-nums">
+                                            {osraCurriculaCount}
+                                        </span>
+                                    </button>
+                                </div>
+
+                                {/* Modal Footer Actions */}
+                                <div className="pt-3 border-t border-[#E7D4AF] flex flex-wrap items-center justify-between gap-2">
+                                    {(isSuperAdmin || isPriest) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                handleDeleteOsra(editService.id, editOsra.id);
+                                                setActiveClassEditor(null);
+                                            }}
+                                            className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 text-xs font-black inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                                        >
+                                            <Trash2 size={14} />
+                                            <span>حذف الفصل</span>
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => setActiveClassEditor(null)}
+                                        className="mr-auto px-5 py-2.5 rounded-xl bg-[#1B2A59] hover:bg-[#142047] text-[#F4D078] text-xs font-black shadow-sm cursor-pointer"
+                                    >
+                                        تم وإغلاق
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                );
+            })()}
+
+            {/* Unsaved Changes Exit Confirmation Modal (Strict Exit Guard) */}
+            {unsavedExitPrompt.isOpen && (
+                <div
+                    className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs animate-in fade-in"
+                    onClick={() => setUnsavedExitPrompt({ isOpen: false, action: null })}
+                >
+                    <div
+                        className="w-full max-w-md bg-[#FFFDF9] border-2 border-amber-400 rounded-3xl shadow-2xl overflow-hidden animate-card-enter"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="bg-gradient-to-l from-[#FEF3C7] to-[#FFFBEB] px-5 py-4 border-b border-amber-200 flex items-center gap-3">
+                            <span className="w-11 h-11 rounded-2xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+                                <AlertTriangle size={22} />
+                            </span>
+                            <div>
+                                <h3 className="font-black text-base text-[#78350F]">
+                                    لديك تعديلات غير محفوظة!
+                                </h3>
+                                <p className="text-xs font-bold text-[#92400E] mt-0.5">
+                                    اختر حفظ واعتماد التعديلات قبل المغادرة أو تجاهلها.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="p-5 space-y-2.5">
+                            <button
+                                type="button"
+                                disabled={isSavingToCloud}
+                                onClick={async () => {
+                                    const nextAction = unsavedExitPrompt.action;
+                                    const ok = await updateSettings(form);
+                                    if (ok) {
+                                        setUnsavedExitPrompt({ isOpen: false, action: null });
+                                        if (typeof nextAction === 'function') nextAction();
+                                    }
+                                }}
+                                className="w-full py-3.5 px-4 rounded-2xl bg-[#1B2A59] hover:bg-[#142047] text-[#F4D078] font-black text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer disabled:opacity-60"
+                            >
+                                {isSavingToCloud ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                                <span>حفظ واعتماد ثم الخروج</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                disabled={isSavingToCloud}
+                                onClick={() => {
+                                    const nextAction = unsavedExitPrompt.action;
+                                    setForm(JSON.parse(JSON.stringify(appSettings)));
+                                    setUnsavedExitPrompt({ isOpen: false, action: null });
+                                    if (typeof nextAction === 'function') nextAction();
+                                }}
+                                className="w-full py-3 px-4 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-black text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
+                            >
+                                <RotateCcw size={15} />
+                                <span>تجاهل التعديلات والخروج</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={() => setUnsavedExitPrompt({ isOpen: false, action: null })}
+                                className="w-full py-2.5 px-4 rounded-2xl bg-[#FAF4E8] hover:bg-[#EFE0C2] text-[#1B2A59] border border-[#DFC48F] font-black text-xs sm:text-sm cursor-pointer"
+                            >
+                                البقاء في الصفحة
+                            </button>
                         </div>
                     </div>
                 </div>
