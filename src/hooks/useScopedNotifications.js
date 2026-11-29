@@ -24,6 +24,11 @@ import { useUrgentInterventionAlerts } from './useUrgentInterventionAlerts';
 import { isThursdayServiceClass } from '../utils/serviceWeek';
 import { logActivity } from '../utils/activityLogger';
 import { readScopedStorage } from '../utils/tenantConfig';
+import {
+    getUpcomingAndTodayBirthdays,
+    hasBirthdayBellBeenSeenToday,
+    markBirthdayBellSeenToday
+} from '../utils/birthdayEngine';
 
 export function useScopedNotifications() {
     const [appSettings, setAppSettings] = useState(() => {
@@ -306,10 +311,85 @@ export function useScopedNotifications() {
         };
     }, [canonicalData, allOsras, scope.osraMapBySyncKey, activityByClass, classCounts, urgentCases]);
 
+    const bellScopeKey = scope.tier === 'master_detailed'
+        ? 'master_all'
+        : (scope.primarySyncKey || scope.stageName || 'servant');
+
+    const [birthdaysSeenToday, setBirthdaysSeenToday] = useState(() =>
+        hasBirthdayBellBeenSeenToday(bellScopeKey)
+    );
+
+    useEffect(() => {
+        setBirthdaysSeenToday(hasBirthdayBellBeenSeenToday(bellScopeKey));
+    }, [bellScopeKey]);
+
+    const todayBirthdayBundle = useMemo(() => {
+        const childrenByClassMap = canonicalData?.childrenByClassMap || new Map();
+        const allowedSet = new Set(scope.allowedSyncKeys || []);
+        const scopedKids = [];
+        if (scope.tier === 'master_detailed') {
+            for (const kids of childrenByClassMap.values()) {
+                scopedKids.push(...kids);
+            }
+        } else {
+            for (const [sk, kids] of childrenByClassMap.entries()) {
+                if (allowedSet.has(sk)) scopedKids.push(...kids);
+            }
+        }
+        const scopedServants = (appSettings?.servants || []).filter((s) =>
+            s &&
+            !s.isDeleted &&
+            !s.deleted &&
+            (scope.tier === 'master_detailed' ||
+                allowedSet.has(String(s.syncKey || '').trim()) ||
+                allowedSet.has(String(s.osraName || '').trim()) ||
+                allowedSet.has(String(s.assignedOsra || '').trim()))
+        );
+        return getUpcomingAndTodayBirthdays({
+            children: scopedKids,
+            servants: scopedServants,
+            windowDays: 7,
+            osraNameMap: scope.osraMapBySyncKey,
+        });
+    }, [canonicalData, scope, appSettings]);
+
+    const todayBirthdays = todayBirthdayBundle.todayBirthdays;
+
     // 6. توليد قائمة الإشعارات المخصصة حسب المستوى الهرمي (4-Tier Scoped Notifications)
     const notifications = useMemo(() => {
         const list = [];
         const weekId = weekRange?.startDate || 'current-week';
+
+        // ─── 0) أعياد ميلاد اليوم (مباشرة أعلى جرس الإشعارات مع تهنئة واتساب فورية) ───
+        for (const b of todayBirthdays) {
+            const bNotifId = `bday_today_${todayBirthdayBundle.todayKey}_${b.id}`;
+            const roleOrClass =
+                b.personType === 'servant'
+                    ? `${b.gender === 'female' ? 'خادمة' : 'خادم'}${b.className ? ` — ${b.className}` : ''}`
+                    : (b.className || 'الفصل');
+            const ageSuffix = b.ageTurning
+                ? ` • ${b.gender === 'female' ? `تتم ${b.ageTurning} سنة` : `يتم ${b.ageTurning} سنة`}`
+                : '';
+
+            list.push({
+                id: bNotifId,
+                fingerprint: bNotifId,
+                category: 'birthday',
+                priority: 'high',
+                urgent: false,
+                icon: 'birthday',
+                isBirthdayToday: true,
+                birthdayItem: b,
+                title: b.name,
+                body: b.gender === 'female' ? 'عيد ميلادها اليوم!' : 'عيد ميلاده اليوم!',
+                meta: `${roleOrClass}${ageSuffix}`,
+                whatsappUrl: b.whatsappUrl || '',
+                telHref: b.telHref || '',
+                rawPhone: b.rawPhone || '',
+                shouldPushToMobile: false,
+                url: b.personType === 'child' && b.personId ? `/#/info/${b.personId}` : '/#/'
+            });
+        }
 
         // ─── أ) إشعارات البث الإداري الفوري (Broadcasts) الموجهة لنطاق الخادم ───
         for (const b of broadcastList) {
@@ -719,7 +799,9 @@ export function useScopedNotifications() {
 
         return list.map(item => ({
             ...item,
-            isRead: readIds.has(item.id)
+            isRead: item.isBirthdayToday
+                ? (birthdaysSeenToday || readIds.has(item.id))
+                : readIds.has(item.id)
         }));
     }, [
         broadcastList,
@@ -730,7 +812,10 @@ export function useScopedNotifications() {
         recentActivityLogs,
         classReportsBySyncKey,
         allScopedChildren,
-        readIds
+        readIds,
+        todayBirthdays,
+        todayBirthdayBundle.todayKey,
+        birthdaysSeenToday
     ]);
 
     const unreadCount = useMemo(() => {
@@ -757,12 +842,19 @@ export function useScopedNotifications() {
     }, [notifications, unreadCount, permission]);
 
     // 8. دوال تحديد الكل كمقروء وتفعيل الإشعارات وإرسال إشعار فوري للخدام
+    const markBirthdaysSeenToday = useCallback(() => {
+        markBirthdayBellSeenToday(bellScopeKey);
+        setBirthdaysSeenToday(true);
+    }, [bellScopeKey]);
+
     const markAllAsRead = useCallback(() => {
         const allIds = notifications.map(n => n.id);
         const updatedSet = markNotificationsAsRead(allIds);
         setReadIds(new Set(updatedSet));
+        markBirthdayBellSeenToday(bellScopeKey);
+        setBirthdaysSeenToday(true);
         updateAppIconBadgeCount(0);
-    }, [notifications]);
+    }, [notifications, bellScopeKey]);
 
     const markSingleAsRead = useCallback((id) => {
         if (!id) return;
@@ -845,12 +937,14 @@ export function useScopedNotifications() {
         scope,
         notifications,
         unreadCount,
+        todayBirthdays,
         stageBreakdowns,
         classReportsBySyncKey,
         churchSummary,
         permission,
         markAllAsRead,
         markSingleAsRead,
+        markBirthdaysSeenToday,
         handleEnableNotifications,
         handleTestMobileNotification,
         sendInstantBroadcast

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { QRCodeCanvas } from 'qrcode.react';
-import { LogOut, Award, CheckCheck, UserCircle, Trophy, Church, ArrowRight, Crown, Search, Users, UserCheck, KeyRound } from 'lucide-react';
+import { LogOut, Award, CheckCheck, UserCircle, Trophy, Church, ArrowRight, Crown, Search, Users, UserCheck, KeyRound, Cake, Sparkles, PartyPopper } from 'lucide-react';
 import { firestore, isFirebaseConfigured } from '../db/firebase';
 import { doc, collection, onSnapshot } from 'firebase/firestore';
 import { decryptData } from '../encryption';
@@ -16,6 +16,9 @@ import { getOsraCurricula, getOsraCopticBookPlans, isCopticBookPlanItem, openCur
 import { ActiveFridayLessonCard } from '../components/CopticBookProgressionSection';
 import { BroadcastMessagesFeed, IncomingMessageToastBanner, NotificationPermissionBanner } from '../components/BroadcastMessageCenter';
 import { DEFAULT_CHURCH_LOGO_PATH, resolveOsraLogoUrl } from '../utils/realChurchStructure';
+import { isPersonBirthdayToday } from '../utils/birthdayEngine';
+import { buildRecipientPhrasing } from '../utils/arabicMessaging';
+import { triggerDailyBirthdayNotification } from '../utils/pwaNotificationService';
 
 function getDistinctionBadge(grade, maxGrade) {
     if (!maxGrade || grade === null || grade === undefined) return { label: 'تم الرصد', cls: 'bg-amber-100 text-amber-800' };
@@ -350,6 +353,31 @@ export default function ParentDashboard() {
     const displayClass = childInfo?.className || childInfo?.osraName || childInfo?.syncKey || className || TENANT_CONFIG.APP_NAME;
     const childImg = childInfo?.profilePic || childInfo?.image || childInfo?.photo;
 
+    const todayBirthdayInfo = useMemo(() => {
+        if (!childInfo) return null;
+        return isPersonBirthdayToday(childInfo);
+    }, [childInfo]);
+
+    const birthdayPhrasing = useMemo(() => {
+        if (!todayBirthdayInfo || !childInfo) return null;
+        return buildRecipientPhrasing({
+            person: childInfo,
+            recipientType: 'child',
+            contactOwner: 'child',
+            className: displayClass,
+        });
+    }, [todayBirthdayInfo, childInfo, displayClass]);
+
+    useEffect(() => {
+        if (!todayBirthdayInfo || !childInfo?.id) return;
+        const parentScopeKey = `parent_${childInfo.id || resolvedChildSyncKey || 'child'}`;
+        void triggerDailyBirthdayNotification(
+            [{ name: displayName, className: displayClass, personType: 'child' }],
+            parentScopeKey,
+            { editionId: 'parent', url: '/#/parent-dashboard' }
+        );
+    }, [todayBirthdayInfo, childInfo?.id, resolvedChildSyncKey, displayName, displayClass]);
+
     if (!childId) {
         if (isParentLocked) {
             return (
@@ -525,6 +553,40 @@ export default function ParentDashboard() {
             </header>
 
             <main className="p-4 max-w-4xl mx-auto mt-5 space-y-5">
+                {/* Regal Coptic Birthday Celebration Card (when logged-in child's birthday is TODAY) */}
+                {todayBirthdayInfo && birthdayPhrasing && (
+                    <section
+                        className="rounded-3xl p-5 sm:p-6 shadow-xl border-2 border-[#E4BA66] text-white relative overflow-hidden animate-card-enter"
+                        style={{ background: 'linear-gradient(135deg, #162447 0%, #243B73 55%, #9A6E1C 100%)' }}
+                    >
+                        <div className="flex flex-col sm:flex-row items-center gap-4 text-center sm:text-right">
+                            <div className="w-16 h-16 rounded-2xl bg-amber-400/20 border-2 border-amber-300/70 text-amber-200 flex items-center justify-center shrink-0 shadow-md">
+                                <Cake size={32} />
+                            </div>
+                            <div className="flex-1 min-w-0 space-y-1.5">
+                                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-400/20 border border-amber-300/50 text-amber-200 text-[11px] font-black">
+                                    <PartyPopper size={13} />
+                                    <span>عيد ميلاد سعيد اليوم!</span>
+                                    {todayBirthdayInfo.ageTurning && (
+                                        <span className="px-1.5 py-0.2 rounded-full bg-amber-300 text-[#162447] text-[10px]">
+                                            {todayBirthdayInfo.ageTurning} سنة
+                                        </span>
+                                    )}
+                                </div>
+                                <h2 className="font-calligraphic text-xl sm:text-2xl font-bold text-amber-100 leading-snug flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+                                    <Sparkles size={18} className="text-amber-300 shrink-0" />
+                                    <span>
+                                        كل سنة و{birthdayPhrasing.pronounYou} {birthdayPhrasing.kindAdj} يا {birthdayPhrasing.firstName}!
+                                    </span>
+                                </h2>
+                                <p className="text-xs sm:text-sm font-bold text-indigo-100/95 leading-relaxed">
+                                    تتمنى لك {TENANT_CONFIG.CHURCH_NAME} عيد ميلاد سعيد مليء بالفرح والبركة والنجاح مع ربنا يسوع المسيح.
+                                </p>
+                            </div>
+                        </div>
+                    </section>
+                )}
+
                 {/* Hero Profile Card */}
                 <div
                     className="rounded-3xl p-6 sm:p-7 shadow-xl relative overflow-hidden flex flex-col sm:flex-row items-center gap-5 text-center sm:text-right border border-amber-400/35 animate-card-enter"

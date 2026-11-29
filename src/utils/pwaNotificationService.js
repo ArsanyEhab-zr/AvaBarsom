@@ -3,6 +3,11 @@
 
 import { TENANT_CONFIG, getAppEdition, getPwaIconUrl, getNotificationTitle, getScopedStorageKey } from './tenantConfig';
 import { LocalNotifications } from '@capacitor/local-notifications';
+import {
+    getLocalTodayKey,
+    hasDailyBirthdayBeenNotified,
+    markDailyBirthdayNotified
+} from './birthdayEngine.js';
 
 const DELIVERED_STORAGE_KEY = getScopedStorageKey('delivered_notif_ids_v1');
 const READ_STORAGE_KEY = getScopedStorageKey('read_notif_ids_v1');
@@ -327,4 +332,99 @@ export async function triggerIncomingMessageNotification(message = {}, editionCo
         fingerprint: options.tag,
         force: false
     });
+}
+
+/**
+ * يجهز حمولة إشعار أعياد ميلاد اليوم (فردي أو جماعي) بصياغة كنسية واضحة خالية من الإيموجي
+ */
+export function buildDailyBirthdayNotificationPayload(todayBirthdays = [], options = {}) {
+    const list = Array.isArray(todayBirthdays) ? todayBirthdays.filter(Boolean) : [];
+    const todayKey = getLocalTodayKey(options.referenceDate || new Date());
+    const editionId = String(options.editionId || getAppEdition() || 'all').trim().toLowerCase();
+    const iconPath = ['admin', 'servant', 'parent'].includes(editionId)
+        ? `/editions/${editionId}/pwa-192x192.png`
+        : getPwaIconUrl();
+    const targetUrl = options.url || (editionId === 'parent' ? '/#/parent-dashboard' : '/#/');
+
+    if (list.length === 0) return null;
+
+    let title = 'عيد ميلاد سعيد اليوم!';
+    let body = '';
+
+    if (list.length === 1) {
+        const person = list[0];
+        const name = String(person.name || 'أحد أبنائنا').trim();
+        const label = person.className
+            ? ` (${person.className})`
+            : (person.personType === 'servant' ? ' (فريق الخدمة)' : '');
+        title = 'عيد ميلاد سعيد اليوم!';
+        body = `اليوم عيد ميلاد ${name}${label} — اضغط لإرسال التهنئة.`;
+    } else {
+        const names = list.map((p) => String(p.name || '').trim()).filter(Boolean);
+        title = `أعياد ميلاد اليوم (${list.length})`;
+        if (names.length <= 3) {
+            body = `يحتفل اليوم بعيد ميلادهم: ${names.join('، ')} — اضغط لإرسال التهنئة.`;
+        } else {
+            const extra = names.length - 3;
+            body = `يحتفل اليوم بعيد ميلادهم: ${names.slice(0, 3).join('، ')} و ${extra} آخرين — اضغط لإرسال التهنئة.`;
+        }
+    }
+
+    return {
+        title,
+        body,
+        todayKey,
+        tag: `daily-birthdays-${todayKey}`,
+        url: targetUrl,
+        icon: iconPath,
+        count: list.length,
+    };
+}
+
+/**
+ * يطلق إشعار أعياد ميلاد اليوم مرة واحدة يومياً لكل نطاق (scopeKey) بدون تكرار مزعج،
+ * ويعيد `showBanner: true` في أول فتح خلال اليوم لعرض شريط تهنئة أنيق داخل التطبيق أيضاً.
+ */
+export async function triggerDailyBirthdayNotification(todayBirthdays = [], scopeKey = 'default', options = {}) {
+    const list = Array.isArray(todayBirthdays) ? todayBirthdays.filter(Boolean) : [];
+    if (list.length === 0) {
+        return { notified: false, osDispatched: false, showBanner: false, payload: null };
+    }
+
+    const referenceDate = options.referenceDate || new Date();
+    const payload = buildDailyBirthdayNotificationPayload(list, { ...options, referenceDate });
+    if (!payload) {
+        return { notified: false, osDispatched: false, showBanner: false, payload: null };
+    }
+
+    if (!options.force && hasDailyBirthdayBeenNotified(scopeKey, referenceDate)) {
+        return { notified: false, alreadyNotified: true, osDispatched: false, showBanner: false, payload };
+    }
+
+    let osDispatched = false;
+    try {
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+            osDispatched = await dispatchNativeAppNotification({
+                title: payload.title,
+                body: payload.body,
+                tag: payload.tag,
+                url: payload.url,
+                iconOverride: payload.icon,
+                urgent: false,
+                fingerprint: `${payload.tag}_${scopeKey}`,
+                force: Boolean(options.force),
+            });
+        }
+    } catch (_e) {
+        osDispatched = false;
+    }
+
+    markDailyBirthdayNotified(scopeKey, referenceDate);
+
+    return {
+        notified: true,
+        osDispatched,
+        showBanner: true,
+        payload,
+    };
 }

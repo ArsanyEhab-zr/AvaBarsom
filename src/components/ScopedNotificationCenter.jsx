@@ -28,7 +28,10 @@ import {
     Home,
     CheckCircle2,
     Cake,
-    HeartHandshake
+    HeartHandshake,
+    MessageCircle,
+    Phone,
+    PartyPopper
 } from 'lucide-react';
 
 function renderNotificationIcon(iconKey) {
@@ -56,11 +59,13 @@ export default function ScopedNotificationCenter({ variant = 'light' }) {
         scope,
         notifications,
         unreadCount,
+        todayBirthdays,
         stageBreakdowns,
         churchSummary,
         permission,
         markAllAsRead,
         markSingleAsRead,
+        markBirthdaysSeenToday,
         handleEnableNotifications,
         handleTestMobileNotification,
         sendInstantBroadcast
@@ -376,6 +381,11 @@ export default function ScopedNotificationCenter({ variant = 'light' }) {
                 <div className="bg-white border-b border-slate-200 px-3 py-2 flex items-center gap-1.5 overflow-x-auto shrink-0">
                     {[
                         { id: 'all', label: `الكل (${notifications.length})`, Icon: Bell },
+                        {
+                            id: 'birthday',
+                            label: todayBirthdays.length > 0 ? `أعياد الميلاد (${todayBirthdays.length})` : 'أعياد الميلاد',
+                            Icon: Cake
+                        },
                         { id: 'attendance', label: 'الحضور والغياب', Icon: CheckCircle2 },
                         { id: 'visitation', label: 'الافتقاد والتدخل العاجل', Icon: HeartHandshake },
                         { id: 'stage_admin', label: 'المرحلة والإدارة', Icon: Layers }
@@ -493,11 +503,13 @@ export default function ScopedNotificationCenter({ variant = 'light' }) {
                             const hasDetails = Array.isArray(notif.detailsList) && notif.detailsList.length > 0;
 
                             const borderStyle =
-                                notif.priority === 'critical'
-                                    ? 'border-rose-300 bg-rose-50/40'
-                                    : !notif.isRead
-                                    ? 'border-indigo-200 bg-white'
-                                    : 'border-slate-200 bg-white/80';
+                                notif.isBirthdayToday
+                                    ? 'border-[#C8942E] bg-gradient-to-l from-[#FDF4E1] to-[#FFFDF9]'
+                                    : notif.priority === 'critical'
+                                        ? 'border-rose-300 bg-rose-50/40'
+                                        : !notif.isRead
+                                            ? 'border-indigo-200 bg-white'
+                                            : 'border-slate-200 bg-white/80';
 
                             return (
                                 <div
@@ -507,25 +519,67 @@ export default function ScopedNotificationCenter({ variant = 'light' }) {
                                 >
                                     <div className="flex items-start justify-between gap-2.5">
                                         <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                                            <div className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200/70 flex items-center justify-center shrink-0">
-                                                {renderNotificationIcon(notif.icon)}
+                                            <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                                                notif.isBirthdayToday
+                                                    ? 'bg-[#C8942E] border-[#B07E20] text-white'
+                                                    : 'bg-amber-50 border-amber-200/70'
+                                            }`}>
+                                                {notif.isBirthdayToday ? <Cake size={18} /> : renderNotificationIcon(notif.icon)}
                                             </div>
                                             <div className="min-w-0 flex-1">
                                                 <div className="flex flex-wrap items-center gap-1.5">
                                                     <h3 className="text-xs sm:text-sm font-black text-slate-900 leading-snug">
                                                         {notif.title}
                                                     </h3>
+                                                    {notif.isBirthdayToday && (
+                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-[#1B2A59] text-[#F4D078] shrink-0">
+                                                            <PartyPopper size={10} />
+                                                            <span>اليوم!</span>
+                                                        </span>
+                                                    )}
                                                     {!notif.isRead && (
                                                         <span className="w-2 h-2 rounded-full bg-indigo-600 inline-block shrink-0" />
                                                     )}
                                                 </div>
-                                                <p className="text-xs font-bold text-slate-600 mt-1 leading-relaxed">
+                                                <p className={`text-xs font-bold mt-1 leading-relaxed ${notif.isBirthdayToday ? 'text-[#8C621E]' : 'text-slate-600'}`}>
                                                     {notif.body}
                                                 </p>
                                                 {notif.meta && (
-                                                    <p className="text-[10px] font-bold text-slate-400 mt-1">
+                                                    <p className={`text-[10px] font-bold mt-1 ${notif.isBirthdayToday ? 'text-[#5E4A25]' : 'text-slate-400'}`}>
                                                         {notif.meta}
                                                     </p>
+                                                )}
+                                                {notif.isBirthdayToday && (notif.whatsappUrl || notif.telHref) && (
+                                                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                                                        {notif.whatsappUrl && (
+                                                            <a
+                                                                href={notif.whatsappUrl}
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    markSingleAsRead(notif.id);
+                                                                }}
+                                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black shadow-2xs transition-colors"
+                                                            >
+                                                                <MessageCircle size={13} />
+                                                                <span>تهنئة واتساب</span>
+                                                            </a>
+                                                        )}
+                                                        {notif.telHref && (
+                                                            <a
+                                                                href={notif.telHref}
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    markSingleAsRead(notif.id);
+                                                                }}
+                                                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FAF4E8] hover:bg-[#1B2A59] text-[#1B2A59] hover:text-[#F4D078] border border-[#DFC48F] text-[11px] font-black transition-colors"
+                                                            >
+                                                                <Phone size={12} />
+                                                                <span>اتصال</span>
+                                                            </a>
+                                                        )}
+                                                    </div>
                                                 )}
                                             </div>
                                         </div>
@@ -608,7 +662,12 @@ export default function ScopedNotificationCenter({ variant = 'light' }) {
         <>
             <button
                 type="button"
-                onClick={() => setIsOpen(true)}
+                onClick={() => {
+                    setIsOpen(true);
+                    if (todayBirthdays.length > 0) {
+                        markBirthdaysSeenToday();
+                    }
+                }}
                 aria-label="إشعارات الخدمة"
                 title={`إشعارات الخدمة (${scope.roleTitle})`}
                 className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all shadow-xs active:scale-95 cursor-pointer ${buttonStyles}`}
