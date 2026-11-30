@@ -1613,11 +1613,11 @@ export default function SystemAdmin() {
                                 return (
                                     <div
                                         key={service.id}
-                                        className="bg-[#FAF3E3]/85 border-2 border-[#DFC48F] rounded-3xl p-4 sm:p-5 relative shadow-sm"
+                                        className="bg-[#FAF3E3]/85 border-2 border-[#DFC48F] rounded-3xl p-4 sm:p-5 relative shadow-sm overflow-hidden"
                                     >
                                         {/* Compact Service Header Bar */}
-                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-3.5">
-                                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-3.5 min-w-0">
+                                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
                                                 <div className="w-11 h-11 rounded-2xl bg-[#FFFDF7] border-2 border-[#C89B3C] p-1 shadow-xs flex items-center justify-center overflow-hidden shrink-0">
                                                     <img
                                                         src={resolveOsraLogoUrl(null, service)}
@@ -1630,27 +1630,27 @@ export default function SystemAdmin() {
                                                     />
                                                 </div>
                                                 <div className="min-w-0 flex-1">
-                                                    <h4 className="font-black text-sm sm:text-base text-[#1B2A59] leading-snug">
+                                                    <h4 className="font-black text-sm sm:text-base text-[#1B2A59] leading-snug break-words">
                                                         {service.name || 'خدمة جديدة (اضغط إعدادات للتسمية)'}
                                                     </h4>
-                                                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                                                        <span className="inline-flex items-center gap-1 text-[10px] font-black bg-[#1B2A59] text-amber-200 px-2.5 py-0.5 rounded-full whitespace-nowrap">
-                                                            <Calendar size={10} className="shrink-0" />
-                                                            <span>{service.scheduleLabel || effectiveSvcLabel}</span>
+                                                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5 min-w-0">
+                                                        <span className="inline-flex items-start gap-1.5 text-[11px] font-black bg-[#1B2A59] text-amber-200 max-w-full whitespace-normal break-words leading-snug text-right rounded-xl px-3 py-1.5">
+                                                            <Calendar size={12} className="shrink-0 mt-0.5" />
+                                                            <span className="min-w-0">{service.scheduleLabel || effectiveSvcLabel}</span>
                                                         </span>
-                                                        <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-[#EFE0C2] text-[#7A5617] px-2 py-0.5 rounded-full whitespace-nowrap">
-                                                            <Users size={10} className="shrink-0" />
+                                                        <span className="inline-flex items-center gap-1 text-[11px] font-bold bg-[#EFE0C2] text-[#7A5617] px-2.5 py-1 rounded-full whitespace-nowrap">
+                                                            <Users size={11} className="shrink-0" />
                                                             <span>{visibleOsrasInService.length} فصل</span>
                                                         </span>
-                                                        <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-emerald-100/90 text-emerald-900 px-2 py-0.5 rounded-full whitespace-nowrap">
-                                                            <BookOpen size={10} className="shrink-0" />
+                                                        <span className="inline-flex items-center gap-1 text-[11px] font-bold bg-emerald-100/90 text-emerald-900 px-2.5 py-1 rounded-full whitespace-nowrap">
+                                                            <BookOpen size={11} className="shrink-0" />
                                                             <span>{serviceCurriculaCount} منهج</span>
                                                         </span>
                                                     </div>
                                                 </div>
                                             </div>
 
-                                            <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto justify-end">
+                                            <div className="flex flex-wrap items-center gap-1.5 shrink-0 w-full sm:w-auto justify-end">
                                                 <button
                                                     type="button"
                                                     onClick={() =>
@@ -1765,81 +1765,114 @@ export default function SystemAdmin() {
                                             </div>
                                         )}
 
-                                        {/* Compact Multi-Column Horizontal Grid of Class Tiles (Lag-Free Mobile UX!) */}
-                                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
-                                            {visibleOsrasInService.map((osra) => {
-                                                const osraCurriculaCount = getOsraCurricula(osra.syncKey, allDbCurricula, [{ ...osra, serviceName: service.name }]).length;
-                                                const osraKeyBadge = osra.osraKey || osra.secretKey || osra.syncKey || '—';
+                                        {/* Adaptive Grid: Full-width card for single-class services, 2-4 columns for multi-class services */}
+                                        {(() => {
+                                            const isSingleClass = visibleOsrasInService.length === 1;
+                                            return (
+                                                <div
+                                                    className={
+                                                        isSingleClass
+                                                            ? 'grid grid-cols-1 gap-2.5'
+                                                            : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5'
+                                                    }
+                                                >
+                                                    {visibleOsrasInService.map((osra) => {
+                                                        const osraCurriculaCount = getOsraCurricula(osra.syncKey, allDbCurricula, [{ ...osra, serviceName: service.name }]).length;
+                                                        const osraKeyBadge = osra.osraKey || osra.secretKey || osra.syncKey || '—';
 
-                                                return (
-                                                    <div
-                                                        key={osra.id}
-                                                        onClick={() => setActiveClassEditor({ sId: service.id, oId: osra.id })}
-                                                        role="button"
-                                                        tabIndex={0}
-                                                        onKeyDown={(e) => {
-                                                            if (e.key === 'Enter' || e.key === ' ') {
-                                                                e.preventDefault();
-                                                                setActiveClassEditor({ sId: service.id, oId: osra.id });
-                                                            }
-                                                        }}
-                                                        className="bg-[#FFFDF9] hover:bg-[#FFF9EB] border border-[#DFC48F] hover:border-[#C8942E] rounded-2xl p-3 flex flex-col justify-between gap-2.5 shadow-2xs hover:shadow-md transition-all cursor-pointer group min-w-0"
-                                                    >
-                                                        <div className="flex items-start gap-2 min-w-0">
-                                                            <div className="w-9 h-9 rounded-xl bg-[#FAF4E8] border border-[#DFC48F] flex items-center justify-center overflow-hidden shrink-0">
-                                                                <img
-                                                                    src={resolveOsraLogoUrl(osra, service)}
-                                                                    width="36"
-                                                                    height="36"
-                                                                    loading="lazy"
-                                                                    onError={(e) => {
-                                                                        e.currentTarget.onerror = null;
-                                                                        e.currentTarget.src = DEFAULT_CHURCH_LOGO_PATH;
-                                                                    }}
-                                                                    className="w-full h-full object-contain p-0.5"
-                                                                    alt={osra.name || 'لوجو الفصل'}
-                                                                />
-                                                            </div>
-                                                            <div className="min-w-0 flex-1">
-                                                                <h5 className="font-black text-xs sm:text-sm text-[#1B2A59] group-hover:text-[#9A6E1C] transition-colors leading-snug line-clamp-2">
-                                                                    {osra.name || 'فصل جديد'}
-                                                                </h5>
-                                                                {osra.amin && (
-                                                                    <p className="text-[10px] font-bold text-[#7A5617] truncate mt-0.5">
-                                                                        {osra.amin}
-                                                                    </p>
-                                                                )}
-                                                            </div>
-                                                        </div>
-
-                                                        <div className="flex flex-wrap items-center gap-1">
-                                                            <span
-                                                                className="text-[10px] font-black bg-[#FAF3E3] text-[#1B2A59] border border-[#E5D3AF] px-1.5 py-0.5 rounded-md truncate max-w-full"
-                                                                dir="ltr"
+                                                        return (
+                                                            <div
+                                                                key={osra.id}
+                                                                onClick={() => setActiveClassEditor({ sId: service.id, oId: osra.id })}
+                                                                role="button"
+                                                                tabIndex={0}
+                                                                onKeyDown={(e) => {
+                                                                    if (e.key === 'Enter' || e.key === ' ') {
+                                                                        e.preventDefault();
+                                                                        setActiveClassEditor({ sId: service.id, oId: osra.id });
+                                                                    }
+                                                                }}
+                                                                className={`bg-[#FFFDF9] hover:bg-[#FFF9EB] border border-[#DFC48F] hover:border-[#C8942E] rounded-2xl p-3 flex flex-col justify-between h-full gap-2.5 shadow-2xs hover:shadow-md transition-all cursor-pointer group min-w-0 overflow-hidden ${
+                                                                    isSingleClass ? 'sm:flex-row sm:items-center sm:gap-4' : ''
+                                                                }`}
                                                             >
-                                                                {osraKeyBadge}
-                                                            </span>
-                                                            <span className="inline-flex items-center gap-0.5 text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded-md">
-                                                                <BookOpen size={9} />
-                                                                <span>{osraCurriculaCount}</span>
-                                                            </span>
-                                                        </div>
+                                                                <div
+                                                                    className={
+                                                                        isSingleClass
+                                                                            ? 'flex items-center gap-3 min-w-0 flex-1'
+                                                                            : 'flex flex-col items-center text-center sm:flex-row sm:items-start sm:text-right gap-2 min-w-0'
+                                                                    }
+                                                                >
+                                                                    <div className="w-9 h-9 rounded-xl bg-[#FAF4E8] border border-[#DFC48F] flex items-center justify-center overflow-hidden shrink-0">
+                                                                        <img
+                                                                            src={resolveOsraLogoUrl(osra, service)}
+                                                                            width="36"
+                                                                            height="36"
+                                                                            loading="lazy"
+                                                                            onError={(e) => {
+                                                                                e.currentTarget.onerror = null;
+                                                                                e.currentTarget.src = DEFAULT_CHURCH_LOGO_PATH;
+                                                                            }}
+                                                                            className="w-full h-full object-contain p-0.5"
+                                                                            alt={osra.name || 'لوجو الفصل'}
+                                                                        />
+                                                                    </div>
+                                                                    <div className="min-w-0 w-full flex-1">
+                                                                        <h5
+                                                                            className={`font-bold text-[#1B2A59] group-hover:text-[#9A6E1C] transition-colors leading-snug ${
+                                                                                isSingleClass
+                                                                                    ? 'text-sm sm:text-base break-words'
+                                                                                    : 'text-xs sm:text-sm line-clamp-2'
+                                                                            }`}
+                                                                        >
+                                                                            {osra.name || 'فصل جديد'}
+                                                                        </h5>
+                                                                        {osra.amin && (
+                                                                            <p className="text-[11px] font-bold text-[#7A5617] truncate mt-0.5">
+                                                                                {osra.amin}
+                                                                            </p>
+                                                                        )}
+                                                                    </div>
+                                                                </div>
 
-                                                        <button
-                                                            type="button"
-                                                            onClick={(e) => {
-                                                                e.stopPropagation();
-                                                                setActiveClassEditor({ sId: service.id, oId: osra.id });
-                                                            }}
-                                                            className="w-full py-1.5 px-2 rounded-xl bg-[#FAF4E8] group-hover:bg-[#1B2A59] text-[#1B2A59] group-hover:text-[#F4D078] border border-[#DFC48F] group-hover:border-[#1B2A59] text-[11px] font-black inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                                                        >
-                                                            <Edit3 size={12} className="shrink-0" />
-                                                            <span>تعديل / المناهج</span>
-                                                        </button>
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
+                                                                <div
+                                                                    className={`flex flex-col gap-2 ${
+                                                                        isSingleClass ? 'sm:flex-row sm:items-center sm:gap-3 sm:shrink-0' : 'mt-auto'
+                                                                    }`}
+                                                                >
+                                                                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] min-w-0">
+                                                                        <span
+                                                                            className="text-[11px] font-black bg-[#FAF3E3] text-[#1B2A59] border border-[#E5D3AF] px-2 py-0.5 rounded-md truncate max-w-full"
+                                                                            dir="ltr"
+                                                                        >
+                                                                            {osraKeyBadge}
+                                                                        </span>
+                                                                        <span className="inline-flex items-center gap-1 text-[11px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md whitespace-nowrap">
+                                                                            <BookOpen size={11} className="shrink-0" />
+                                                                            <span>{osraCurriculaCount} منهج</span>
+                                                                        </span>
+                                                                    </div>
+
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            setActiveClassEditor({ sId: service.id, oId: osra.id });
+                                                                        }}
+                                                                        className={`${
+                                                                            isSingleClass ? 'w-full sm:w-auto sm:px-4' : 'w-full'
+                                                                        } py-2 px-2.5 rounded-xl bg-[#FAF4E8] group-hover:bg-[#1B2A59] text-[#1B2A59] group-hover:text-[#F4D078] border border-[#DFC48F] group-hover:border-[#1B2A59] text-[11px] font-black inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap`}
+                                                                    >
+                                                                        <Edit3 size={12} className="shrink-0" />
+                                                                        <span>تعديل / المناهج</span>
+                                                                    </button>
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            );
+                                        })()}
                                     </div>
                                 );
                             })}
