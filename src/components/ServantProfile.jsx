@@ -33,7 +33,7 @@ import { buildSmartWhatsAppMessage } from '../utils/arabicMessaging';
 import { getAuth, updateProfile } from 'firebase/auth';
 import { firestore } from '../db/firebase';
 import { db } from '../db/database';
-import { uploadImageToCloudinary, uploadImageWithFallback, compressImageToBase64 } from '../utils/cloudinary';
+import { uploadImageToCloudinary, uploadImageWithFallback, compressImageToBase64, isLikelyImageFile } from '../utils/cloudinary';
 import { logActivity } from '../utils/activityLogger';
 import { readScopedStorage, writeScopedStorage } from '../utils/tenantConfig';
 
@@ -556,13 +556,8 @@ export default function ServantProfile({ servantData = null, servant = null, isO
         // Reset input for re-selection
         e.target.value = '';
 
-        if (!file.type.startsWith('image/')) {
-            setNotification({ type: 'error', message: 'يرجى اختيار ملف صورة صالح (JPG, PNG, WEBP)' });
-            return;
-        }
-
-        if (file.size > 10 * 1024 * 1024) {
-            setNotification({ type: 'error', message: 'حجم الصورة كبير جداً، الحد الأقصى المسموح به 10 ميجابايت' });
+        if (!isLikelyImageFile(file)) {
+            setNotification({ type: 'error', message: 'يرجى اختيار ملف صورة صالح (JPG, PNG, WEBP, HEIC)' });
             return;
         }
 

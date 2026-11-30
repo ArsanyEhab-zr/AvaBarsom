@@ -4,7 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db/database';
 import useAutoSync from '../hooks/useAutoSync';
 import { ArrowRight, Phone, MapPin, ClipboardList, Briefcase, Calendar, Info, Map, AlertTriangle, PartyPopper, Trash2, Camera, Loader2, User, Edit3 } from 'lucide-react';
-import { deleteChildRecord } from '../db/sync';
+import { deleteChildRecord, syncWithCloud } from '../db/sync';
 import { uploadImageWithFallback } from '../utils/cloudinary';
 import { resolveUserAccessScope } from '../utils/notificationScopeEngine';
 import { useSmartNavigation } from '../hooks/useSmartNavigation';
@@ -53,6 +53,9 @@ export default function ChildInfo() {
                 isDirty: true,
                 updatedAt: now
             });
+            if (child.syncKey) {
+                void syncWithCloud(child.syncKey);
+            }
             triggerAutoSync();
             alert('تم تحديث صورة المخدوم بنجاح!');
         } catch (err) {

@@ -42,6 +42,11 @@ export default function ChildPhotoPicker({
     const [webcamError, setWebcamError] = useState('');
     const [facingMode, setFacingMode] = useState('environment');
     const [isStartingCamera, setIsStartingCamera] = useState(false);
+    const [imgError, setImgError] = useState(false);
+
+    useEffect(() => {
+        setImgError(false);
+    }, [photoUrl]);
 
     const stopWebcamStream = useCallback(() => {
         if (streamRef.current) {
@@ -196,7 +201,7 @@ export default function ChildPhotoPicker({
                 type="file"
                 accept="image/*"
                 capture="environment"
-                className="hidden"
+                className="sr-only"
                 onChange={handleFileInputChange}
                 disabled={isUploading}
                 aria-hidden="true"
@@ -207,7 +212,7 @@ export default function ChildPhotoPicker({
                 ref={galleryInputRef}
                 type="file"
                 accept="image/*"
-                className="hidden"
+                className="sr-only"
                 onChange={handleFileInputChange}
                 disabled={isUploading}
                 aria-hidden="true"
@@ -412,14 +417,13 @@ export default function ChildPhotoPicker({
                         >
                             {isUploading ? (
                                 <Loader2 className="animate-spin text-[#1B2A59]" size={24} />
-                            ) : photoUrl ? (
+                            ) : photoUrl && !imgError ? (
                                 <img
+                                    key={photoUrl || 'placeholder'}
                                     src={photoUrl}
                                     className="w-full h-full object-cover"
                                     alt={altText}
-                                    onError={(e) => {
-                                        e.currentTarget.style.display = 'none';
-                                    }}
+                                    onError={() => setImgError(true)}
                                 />
                             ) : (
                                 <User size={34} />
@@ -454,13 +458,12 @@ export default function ChildPhotoPicker({
                             <Loader2 className="animate-spin mb-1" size={26} />
                             <span className="text-[10px] font-black">جاري الرفع</span>
                         </div>
-                    ) : photoUrl ? (
+                    ) : photoUrl && !imgError ? (
                         <img
+                            key={photoUrl || 'placeholder'}
                             src={photoUrl}
                             alt={altText}
-                            onError={(e) => {
-                                e.currentTarget.style.display = 'none';
-                            }}
+                            onError={() => setImgError(true)}
                             className="w-full h-full object-cover"
                         />
                     ) : (

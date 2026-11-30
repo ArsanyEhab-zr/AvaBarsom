@@ -83,6 +83,28 @@ const dataUrlToBlob = (dataUrl) => {
     return new Blob([u8arr], { type: mime });
 };
 
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i;
+const NON_IMAGE_EXT_REGEX = /\.(pdf|xlsx?|csv|docx?|pptx?|mp4|mov|webm|mkv|mp3|wav|zip|rar)$/i;
+const HEIC_EXT_REGEX = /\.(heic|heif)$/i;
+const OFFLINE_BASE64_SAFE_LIMIT = 70000;
+
+export const isLikelyImageFile = (file) => {
+    if (!file || typeof file === 'string') return false;
+    const type = String(file.type || '').trim().toLowerCase();
+    const name = String(file.name || '').trim().toLowerCase();
+    if (type.startsWith('image/')) return true;
+    if (IMAGE_EXT_REGEX.test(name)) return true;
+    if (type === '') return !name || !NON_IMAGE_EXT_REGEX.test(name);
+    return false;
+};
+
+export const isHeicImageFile = (file) => {
+    if (!file || typeof file === 'string') return false;
+    const type = String(file.type || '').trim().toLowerCase();
+    const name = String(file.name || '').trim().toLowerCase();
+    return type.includes('heic') || type.includes('heif') || HEIC_EXT_REGEX.test(name);
+};
+
 export const compressImageToBase64 = (fileOrDataUri, maxWidth = 800, maxHeight = 800, quality = 0.82) => {
     return new Promise((resolve, reject) => {
         if (!fileOrDataUri) return reject(new Error("لم يتم تحديد ملف صورة"));
@@ -90,31 +112,89 @@ export const compressImageToBase64 = (fileOrDataUri, maxWidth = 800, maxHeight =
             if (typeof fileOrDataUri === 'string') return resolve(fileOrDataUri);
             return reject(new Error("معالجة الصور غير متاحة في هذه البيئة"));
         }
-        readSourceAsDataUrl(fileOrDataUri).then((dataUrl) => {
+
+        const renderToCanvas = (srcUrl, revokeFn = null) => {
             const img = new Image();
-            img.onerror = () => reject(new Error("فشل معالجة الصورة"));
-            img.onload = () => {
-                let { width, height } = img;
-                if (width > height) {
-                    if (width > maxWidth) {
-                        height = Math.round((height * maxWidth) / width);
-                        width = maxWidth;
+            const cleanup = () => {
+                if (typeof revokeFn === 'function') {
+                    try {
+                        revokeFn();
+                    } catch {
+                        // Ignore revoke errors
                     }
-                } else if (height > maxHeight) {
-                    width = Math.round((width * maxHeight) / height);
-                    height = maxHeight;
                 }
-                const canvas = document.createElement('canvas');
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext('2d');
-                ctx.drawImage(img, 0, 0, width, height);
-                const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
-                resolve(compressedDataUrl);
             };
-            img.src = dataUrl;
-        }).catch(reject);
+            img.onerror = () => {
+                cleanup();
+                reject(new Error("فشل معالجة الصورة"));
+            };
+            img.onload = () => {
+                try {
+                    let { width, height } = img;
+                    if (width > height) {
+                        if (width > maxWidth) {
+                            height = Math.round((height * maxWidth) / width);
+                            width = maxWidth;
+                        }
+                    } else if (height > maxHeight) {
+                        width = Math.round((width * maxHeight) / height);
+                        height = maxHeight;
+                    }
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, width);
+                    canvas.height = Math.max(1, height);
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) {
+                        cleanup();
+                        return reject(new Error("تعذر تهيئة أداة ضغط الصورة"));
+                    }
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
+                    cleanup();
+                    resolve(compressedDataUrl);
+                } catch (err) {
+                    cleanup();
+                    reject(err instanceof Error ? err : new Error("فشل معالجة الصورة"));
+                }
+            };
+            img.src = srcUrl;
+        };
+
+        if (typeof fileOrDataUri !== 'string' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            try {
+                const objectUrl = URL.createObjectURL(fileOrDataUri);
+                renderToCanvas(objectUrl, () => URL.revokeObjectURL(objectUrl));
+                return;
+            } catch {
+                // Fall back to FileReader if createObjectURL fails
+            }
+        }
+
+        readSourceAsDataUrl(fileOrDataUri)
+            .then((dataUrl) => renderToCanvas(dataUrl))
+            .catch(reject);
     });
+};
+
+const compressImageForOfflineStorage = async (file, opts = {}) => {
+    const baseMaxW = opts.maxWidth || 800;
+    const baseMaxH = opts.maxHeight || baseMaxW;
+    const baseQuality = opts.quality || 0.82;
+    const steps = [
+        { w: baseMaxW, h: baseMaxH, q: baseQuality },
+        { w: Math.min(baseMaxW, 560), h: Math.min(baseMaxH, 560), q: Math.min(baseQuality, 0.72) },
+        { w: Math.min(baseMaxW, 420), h: Math.min(baseMaxH, 420), q: Math.min(baseQuality, 0.65) },
+        { w: Math.min(baseMaxW, 320), h: Math.min(baseMaxH, 320), q: Math.min(baseQuality, 0.55) }
+    ];
+
+    let lastResult = '';
+    for (const step of steps) {
+        lastResult = await compressImageToBase64(file, step.w, step.h, step.q);
+        if (lastResult && lastResult.length < OFFLINE_BASE64_SAFE_LIMIT) {
+            return lastResult;
+        }
+    }
+    return lastResult;
 };
 
 const assertCloudinaryReady = () => {
@@ -142,14 +222,16 @@ export const uploadImageToCloudinary = async (fileOrDataUri, optionsOrResourceTy
     const folder = opts.folder || `${getTenantFolderPrefix()}/${classSegment}/photos`;
 
     let uploadPayload = fileOrDataUri;
-    const isImageFile = typeof fileOrDataUri !== 'string' && fileOrDataUri?.type?.startsWith('image/');
+    const isImageFile = isLikelyImageFile(fileOrDataUri);
     const isImageDataUrl = typeof fileOrDataUri === 'string' && fileOrDataUri.startsWith('data:image/');
 
     if ((isImageFile || isImageDataUrl) && typeof Image !== 'undefined' && typeof document !== 'undefined') {
         try {
             uploadPayload = await compressImageToBase64(fileOrDataUri, maxWidth, maxHeight, quality);
         } catch (compressionErr) {
+            // For HEIC/HEIF or formats the browser canvas cannot decode, upload original file directly so Cloudinary transcodes it server-side
             console.warn('[Cloudinary] Image compression skipped, uploading original:', compressionErr?.message);
+            uploadPayload = fileOrDataUri;
         }
     }
 
@@ -344,7 +426,14 @@ export const uploadImageWithFallback = async (file, optionsOrResourceType = 'ima
         if (!isConfigured) {
             console.info("Cloudinary not configured yet — storing compressed Base64 image locally.");
         }
-        return await compressImageToBase64(file, opts.maxWidth || 800, opts.maxHeight || 800, opts.quality || 0.82);
+        try {
+            return await compressImageForOfflineStorage(file, opts);
+        } catch (offlineErr) {
+            if (isHeicImageFile(file)) {
+                throw new Error('تعذر معالجة صورة HEIC بدون إنترنت؛ يرجى التحقق من الاتصال والمحاولة مرة أخرى.');
+            }
+            throw offlineErr;
+        }
     }
     try {
         const secureUrl = await uploadImageToCloudinary(file, opts);
@@ -352,7 +441,14 @@ export const uploadImageWithFallback = async (file, optionsOrResourceType = 'ima
     } catch (cdnError) {
         console.warn("CDN upload failed, seamlessly falling back to compressed Base64:", cdnError);
     }
-    return await compressImageToBase64(file, opts.maxWidth || 800, opts.maxHeight || 800, opts.quality || 0.82);
+    try {
+        return await compressImageForOfflineStorage(file, opts);
+    } catch (fallbackErr) {
+        if (isHeicImageFile(file)) {
+            throw new Error('تعذر رفع صورة HEIC حالياً؛ يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى.');
+        }
+        throw fallbackErr;
+    }
 };
 
 /**

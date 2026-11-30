@@ -1437,3 +1437,37 @@ test('same-week multi-day sessions count Sunday + Thursday attendances and absen
  assert.equal(rowAll3['إجمالي حضور الخدمة'], 2);
  assert.equal(rowAll3['إجمالي حضور القداس'], 1);
 });
+
+test('Mobile image upload hardening: isLikelyImageFile, ChildPhotoPicker sr-only & ChildInfo immediate syncWithCloud', async () => {
+ const { isLikelyImageFile, isHeicImageFile } = await import('../src/utils/cloudinary.js');
+ const fs = await import('node:fs');
+ const path = await import('node:path');
+
+ // 1. isLikelyImageFile accepts empty MIME (Android camera), HEIC/HEIF, and standard images
+ assert.equal(isLikelyImageFile({ type: '', name: 'IMG_20261130' }), true);
+ assert.equal(isLikelyImageFile({ type: '', name: '' }), true);
+ assert.equal(isLikelyImageFile({ type: 'image/jpeg', name: 'photo.jpg' }), true);
+ assert.equal(isLikelyImageFile({ type: '', name: 'portrait.HEIC' }), true);
+ assert.equal(isLikelyImageFile({ type: 'image/heic', name: 'iphone.heic' }), true);
+ assert.equal(isLikelyImageFile({ type: 'application/octet-stream', name: 'camera.heif' }), true);
+ assert.equal(isLikelyImageFile({ type: 'application/pdf', name: 'book.pdf' }), false);
+ assert.equal(isLikelyImageFile({ type: '', name: 'curriculum.pdf' }), false);
+ assert.equal(isLikelyImageFile(null), false);
+
+ // 2. isHeicImageFile detects HEIC/HEIF reliably
+ assert.equal(isHeicImageFile({ type: 'image/heic', name: 'a.heic' }), true);
+ assert.equal(isHeicImageFile({ type: '', name: 'IMG_99.HEIF' }), true);
+ assert.equal(isHeicImageFile({ type: 'image/jpeg', name: 'a.jpg' }), false);
+
+ // 3. ChildPhotoPicker uses sr-only (in-app WebView safe) and has no sticky style.display = 'none'
+ const pickerSrc = fs.readFileSync(path.resolve('src/components/ChildPhotoPicker.jsx'), 'utf8');
+ const srOnlyInputs = pickerSrc.match(/className="sr-only"/g) || [];
+ assert.ok(srOnlyInputs.length >= 2, 'Both camera and gallery inputs must use className="sr-only"');
+ assert.equal(pickerSrc.includes("style.display = 'none'"), false, 'ChildPhotoPicker must not mutate style.display = none on img');
+ assert.ok(pickerSrc.includes('setImgError(false)'), 'ChildPhotoPicker must reset imgError state when photoUrl changes');
+
+ // 4. ChildInfo triggers immediate syncWithCloud after profilePic update
+ const childInfoSrc = fs.readFileSync(path.resolve('src/pages/ChildInfo.jsx'), 'utf8');
+ assert.ok(childInfoSrc.includes('syncWithCloud'), 'ChildInfo must import syncWithCloud');
+ assert.ok(childInfoSrc.includes('syncWithCloud(child.syncKey)'), 'ChildInfo must trigger immediate syncWithCloud(child.syncKey) after updating profilePic');
+});
