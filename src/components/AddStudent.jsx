@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+    AlertTriangle,
     Camera,
     Calendar,
     Edit3,
@@ -21,11 +22,13 @@ import {
 } from 'lucide-react';
 import { db } from '../db/database';
 import { syncWithCloud } from '../db/sync';
+import { clearLocalChildTombstone, findDeletedChildTombstone } from '../db/childSync';
 import { uploadImageWithFallback } from '../utils/cloudinary';
 import { createCanonicalChildRecord } from '../utils/churchDataEngine';
 import { logActivity } from '../utils/activityLogger';
 import { getImpersonatedOsra, resolveUserAccessScope } from '../utils/notificationScopeEngine';
 import { readScopedStorage } from '../utils/tenantConfig';
+import { findSimilarActiveChildren, normalizeArabicSearchText } from '../utils/arabicSearch';
 import useAutoSync from '../hooks/useAutoSync';
 import ChildPhotoPicker from './ChildPhotoPicker';
 
@@ -105,10 +108,14 @@ export function StudentFormModal({
     const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [isLocating, setIsLocating] = useState(false);
+    const [duplicateWarningMatches, setDuplicateWarningMatches] = useState([]);
+    const [isDuplicateWarningOpen, setIsDuplicateWarningOpen] = useState(false);
 
     useEffect(() => {
         if (!isOpen && !embedded) return;
         setForm(buildInitialForm(editingChild, resolvedDefaultSyncKey));
+        setDuplicateWarningMatches([]);
+        setIsDuplicateWarningOpen(false);
     }, [isOpen, embedded, editingChild, resolvedDefaultSyncKey]);
 
     if (!embedded && !isOpen) return null;
@@ -165,25 +172,29 @@ export function StudentFormModal({
         );
     };
 
-    const handleSubmit = async (e) => {
-        e.preventDefault();
+    const performSave = async ({ allowDuplicateName = false } = {}) => {
         const trimmedName = String(form.name || '').trim();
-        if (!trimmedName) {
-            alert('يرجى كتابة الاسم الرباعي للمخدوم أولاً.');
-            return;
-        }
-
         const targetSyncKey = String(form.syncKey || resolvedDefaultSyncKey || '').trim();
-        if (!targetSyncKey || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(targetSyncKey)) {
-            alert('يرجى تحديد الفصل / الأسرة التابع لها المخدوم أولاً.');
-            return;
-        }
+        if (!trimmedName || !targetSyncKey) return;
 
         setIsSaving(true);
         try {
             const nowIso = new Date().toISOString();
             const bMonth = parseBirthMonth(form.birthDate);
+            const tombstoneMatch = !allowDuplicateName
+                ? await findDeletedChildTombstone(targetSyncKey, trimmedName)
+                : null;
+            const revivedSource = !editingChild && tombstoneMatch?.localDeletedChild
+                ? tombstoneMatch.localDeletedChild
+                : null;
+            const existingDeletedAt = Number(tombstoneMatch?.deletedAt || editingChild?.deletedAt || 0);
+            const shouldReviveLifecycle = Boolean(editingChild?.isDeleted || tombstoneMatch);
+            const resolvedRestoredAt = shouldReviveLifecycle
+                ? Math.max(Date.now(), existingDeletedAt + 1000)
+                : (editingChild?.restoredAt || null);
+
             const canonicalPayload = createCanonicalChildRecord({
+                ...(revivedSource || {}),
                 ...(editingChild || {}),
                 name: trimmedName,
                 gender: form.gender === 'بنت' ? 'بنت' : 'ولد',
@@ -205,17 +216,27 @@ export function StudentFormModal({
                 confessionFather: form.fatherConfessor.trim(),
                 specialNotes: form.specialNotes.trim(),
                 profilePic: form.profilePic.trim(),
-                streak: editingChild ? (editingChild.streak || 0) : 0,
-                gotClothes: editingChild ? Boolean(editingChild.gotClothes) : false,
+                streak: editingChild ? (editingChild.streak || 0) : (revivedSource?.streak || 0),
+                gotClothes: editingChild ? Boolean(editingChild.gotClothes) : Boolean(revivedSource?.gotClothes),
+                createdAt: editingChild?.createdAt || nowIso,
                 updatedAt: nowIso,
                 isDirty: true,
                 isDeleted: false,
-                restoredAt: editingChild?.isDeleted ? Date.now() : (editingChild?.restoredAt || null)
+                deletedAt: shouldReviveLifecycle ? (existingDeletedAt || null) : null,
+                deletedBy: shouldReviveLifecycle ? (tombstoneMatch?.deletedBy || editingChild?.deletedBy || null) : null,
+                restoredAt: resolvedRestoredAt,
+                lifecycleDirty: shouldReviveLifecycle,
+                explicitNewAddition: !editingChild,
+                allowDuplicateName: Boolean(allowDuplicateName || editingChild?.allowDuplicateName)
             }, targetSyncKey);
 
             // إزالة أي حقول قديمة خاصة بالشموسية عند التحديث
             delete canonicalPayload.isOrdained;
             delete canonicalPayload.ordinationRank;
+
+            if (shouldReviveLifecycle) {
+                clearLocalChildTombstone(canonicalPayload);
+            }
 
             await db.children.put(canonicalPayload);
             logActivity(
@@ -223,18 +244,73 @@ export function StudentFormModal({
                 `${editingChild ? 'تعديل بيانات المخدوم' : 'إضافة مخدوم جديد'}: ${canonicalPayload.name} (${activeClassLabel})`
             );
 
-            void syncWithCloud(targetSyncKey);
-            triggerAutoSync();
+            let syncedOnline = false;
+            const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+            if (isOnlineNow) {
+                try {
+                    const syncRes = await Promise.race([
+                        syncWithCloud(targetSyncKey),
+                        new Promise((resolve) => setTimeout(() => resolve({ success: false, timedOut: true }), 10000))
+                    ]);
+                    syncedOnline = Boolean(syncRes?.success);
+                } catch (syncErr) {
+                    console.warn('Immediate cloud sync deferred:', syncErr?.message || syncErr);
+                }
+            }
+            if (!syncedOnline) {
+                triggerAutoSync();
+            }
 
             if (onSaved) onSaved(canonicalPayload);
             if (onClose) onClose();
-            alert(editingChild ? 'تم تحديث بيانات المخدوم بنجاح!' : 'تم حفظ المخدوم الجديد بنجاح!');
+            if (syncedOnline) {
+                alert(editingChild ? 'تم تحديث ومزامنة بيانات المخدوم بنجاح!' : 'تم حفظ ومزامنة المخدوم بنجاح!');
+            } else {
+                alert('تم الحفظ محلياً على جهازك — سيتم الرفع للسحابة تلقائياً عند استقرار الإنترنت.');
+            }
         } catch (err) {
             console.error('Save student error:', err);
             alert('حدث خطأ أثناء حفظ البيانات، حاول مرة أخرى.');
         } finally {
             setIsSaving(false);
         }
+    };
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        const trimmedName = String(form.name || '').trim();
+        if (!trimmedName) {
+            alert('يرجى كتابة الاسم الرباعي للمخدوم أولاً.');
+            return;
+        }
+
+        const targetSyncKey = String(form.syncKey || resolvedDefaultSyncKey || '').trim();
+        if (!targetSyncKey || ['MASTER_ACCESS', 'ADMIN_MODE', 'STAGE_ADMIN'].includes(targetSyncKey)) {
+            alert('يرجى تحديد الفصل / الأسرة التابع لها المخدوم أولاً.');
+            return;
+        }
+
+        const nameChanged = !editingChild || normalizeArabicSearchText(trimmedName) !== normalizeArabicSearchText(editingChild.name || '');
+        if (nameChanged) {
+            try {
+                const allChildren = await db.children.toArray();
+                const matches = findSimilarActiveChildren(
+                    trimmedName,
+                    allChildren,
+                    editingChild?.id || null,
+                    targetSyncKey
+                );
+                if (matches.length > 0) {
+                    setDuplicateWarningMatches(matches);
+                    setIsDuplicateWarningOpen(true);
+                    return;
+                }
+            } catch (dupErr) {
+                console.warn('Duplicate check skipped:', dupErr?.message || dupErr);
+            }
+        }
+
+        await performSave({ allowDuplicateName: false });
     };
 
     const formContent = (
@@ -589,17 +665,136 @@ export function StudentFormModal({
         </div>
     );
 
-    if (embedded) return formContent;
-
-    return (
+    const duplicateWarningDialog = isDuplicateWarningOpen ? (
         <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-[#0F1B3A]/65 backdrop-blur-sm animate-fade-in"
-            onClick={(e) => {
-                if (e.target === e.currentTarget && onClose) onClose();
+            className="fixed inset-0 z-[10060] flex items-center justify-center p-4 bg-[#0F1B3A]/70 backdrop-blur-xs animate-fade-in"
+            dir="rtl"
+            onClick={() => {
+                setIsDuplicateWarningOpen(false);
+                setDuplicateWarningMatches([]);
             }}
         >
-            {formContent}
+            <div
+                className="w-full max-w-md rounded-3xl bg-[#FFFDF9] border-2 border-[#C8942E]/70 shadow-2xl overflow-hidden animate-card-enter"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div
+                    className="px-5 py-4 text-white flex items-center justify-between gap-2"
+                    style={{ background: 'linear-gradient(135deg, #162447 0%, #1F3463 65%, #8C621E 100%)' }}
+                >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-9 h-9 rounded-xl bg-amber-400/20 border border-amber-300/50 text-amber-200 flex items-center justify-center shrink-0">
+                            <AlertTriangle size={18} />
+                        </span>
+                        <h3 className="font-black text-sm text-[#FCE9B8] leading-snug">
+                            تنبيه: يوجد مخدوم مسجل باسم مطابق أو مشابه
+                        </h3>
+                    </div>
+                    <button
+                        type="button"
+                        aria-label="إغلاق التنبيه"
+                        onClick={() => {
+                            setIsDuplicateWarningOpen(false);
+                            setDuplicateWarningMatches([]);
+                        }}
+                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                        <X size={15} />
+                    </button>
+                </div>
+
+                <div className="p-5 space-y-4">
+                    <p className="text-xs font-bold text-[#5E5242] leading-relaxed">
+                        تم العثور على مخدوم مسجل بالفعل بنفس الاسم أو باسم مشابه جداً. يرجى مراجعة البيانات التالية قبل الحفظ لمنع التكرار:
+                    </p>
+
+                    <div className="max-h-52 overflow-y-auto space-y-2.5 pr-0.5">
+                        {duplicateWarningMatches.map(({ child: existing, sameClass }) => {
+                            const parentPhone = existing.motherPhone || existing.fatherPhone || existing.childPhone || existing.phone || '';
+                            const osraLabel = existing.osraName || existing.className || existing.syncKey || 'فصل غير محدد';
+                            return (
+                                <div
+                                    key={String(existing.id || existing.cloudId || existing.name)}
+                                    className="rounded-2xl bg-[#FAF4E8] border border-[#DFC48F] p-3.5 space-y-1.5"
+                                >
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="font-black text-sm text-[#1B2A59]">{existing.name}</span>
+                                        {sameClass && (
+                                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-black shrink-0">
+                                                نفس الفصل
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-bold text-[#6E604F]">
+                                        <span>الفصل: <strong className="text-[#1B2A59]">{osraLabel}</strong></span>
+                                        {existing.birthDate && (
+                                            <span className="inline-flex items-center gap-1">
+                                                <Calendar size={11} className="text-[#9E7628]" />
+                                                {existing.birthDate}
+                                            </span>
+                                        )}
+                                        {parentPhone && (
+                                            <span className="inline-flex items-center gap-1" dir="ltr">
+                                                <Phone size={11} className="text-[#9E7628]" />
+                                                {parentPhone}
+                                            </span>
+                                        )}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+
+                    <div className="flex flex-col gap-2 pt-1">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setIsDuplicateWarningOpen(false);
+                                setDuplicateWarningMatches([]);
+                            }}
+                            className="w-full py-3 px-4 rounded-2xl bg-[#1B2A59] hover:bg-[#142047] text-[#F4D078] font-black text-xs sm:text-sm shadow-sm cursor-pointer transition-colors"
+                        >
+                            إلغاء (المخدوم مسجل بالفعل)
+                        </button>
+                        <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={async () => {
+                                setIsDuplicateWarningOpen(false);
+                                setDuplicateWarningMatches([]);
+                                await performSave({ allowDuplicateName: true });
+                            }}
+                            className="w-full py-3 px-4 rounded-2xl bg-[#FAF4E8] hover:bg-[#EFE0C2] text-[#1B2A59] border border-[#C8942E]/70 font-black text-xs sm:text-sm cursor-pointer transition-colors disabled:opacity-60"
+                        >
+                            متابعة الإضافة (تشابه أسماء فقط)
+                        </button>
+                    </div>
+                </div>
+            </div>
         </div>
+    ) : null;
+
+    if (embedded) {
+        return (
+            <>
+                {formContent}
+                {duplicateWarningDialog}
+            </>
+        );
+    }
+
+    return (
+        <>
+            <div
+                className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-[#0F1B3A]/65 backdrop-blur-sm animate-fade-in"
+                onClick={(e) => {
+                    if (e.target === e.currentTarget && onClose) onClose();
+                }}
+            >
+                {formContent}
+            </div>
+            {duplicateWarningDialog}
+        </>
     );
 }
 

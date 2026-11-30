@@ -4,10 +4,16 @@ export const timestamp = value => typeof value === 'number' ? value : (value?.to
 export const normalizeArabicName = normalizeArabicText;
 export const childAliases = child => [...new Set([child.id, child.cloudId, child.qrId, ...(child.aliasIds || [])].filter(v => v != null && v !== '').map(String))];
 export const childNameKey = child => `${child.syncKey}::${normalizeArabicName(child.name || '')}`;
-export const sameChild = (a, b) => String(a.syncKey) === String(b.syncKey) && (
-    childAliases(a).some(id => childAliases(b).includes(id)) ||
-    (!!a.name && !!b.name && childNameKey(a) === childNameKey(b))
-);
+export const sameChild = (a, b) => {
+    if (String(a.syncKey) !== String(b.syncKey)) return false;
+    if (childAliases(a).some(id => childAliases(b).includes(id))) return true;
+    // If either active record was explicitly confirmed as a distinct homonym ("تشابه أسماء فقط"),
+    // never merge/hide them by name alone — only match by canonical ID/alias.
+    if (!a.isDeleted && !b.isDeleted && (a.allowDuplicateName || b.allowDuplicateName)) {
+        return false;
+    }
+    return Boolean(a.name && b.name && childNameKey(a) === childNameKey(b));
+};
 export const deletionWins = (deleted, active) => deleted?.isDeleted === true && timestamp(active?.restoredAt) <= timestamp(deleted.deletedAt);
 export const attendanceIdentity = child => ({
     childId: String(child.cloudId || child.id), childCloudId: String(child.cloudId || child.id),

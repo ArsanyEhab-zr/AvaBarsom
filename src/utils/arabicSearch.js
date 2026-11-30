@@ -186,3 +186,82 @@ export function buildServantSearchFields(servant = {}, osraMeta = {}) {
         ...notesTexts,
     ];
 }
+
+/**
+ * Finds active students with an exact or strongly similar normalized Arabic name.
+ * Never deletes or mutates records; used purely for pre-save duplicate-name confirmation.
+ *
+ * @param {string} candidateName
+ * @param {Array} activeChildren
+ * @param {string|null} excludeChildId
+ * @param {string} preferredSyncKey
+ * @returns {Array<{ child: Object, matchType: 'exact'|'prefix3'|'prefix2', sameClass: boolean }>}
+ */
+export function findSimilarActiveChildren(candidateName = '', activeChildren = [], excludeChildId = null, preferredSyncKey = '') {
+    const normCandidate = normalizeArabicSearchText(candidateName);
+    if (!normCandidate) return [];
+    const candidateTokens = normCandidate.split(' ').filter(Boolean);
+    if (candidateTokens.length < 2) return [];
+
+    const excludeStr = excludeChildId != null && String(excludeChildId).trim() !== '' ? String(excludeChildId).trim() : '';
+    const prefKey = String(preferredSyncKey || '').trim();
+    const results = [];
+    const seenIds = new Set();
+
+    for (const child of (Array.isArray(activeChildren) ? activeChildren : [])) {
+        if (!child || child.isDeleted === true || child.deleted === true) continue;
+        const rawName = String(child.name || '').trim();
+        if (!rawName) continue;
+
+        const childIds = [
+            child.id,
+            child.cloudId,
+            ...(Array.isArray(child.aliasIds) ? child.aliasIds : [])
+        ].filter((v) => v != null && String(v).trim() !== '').map(String);
+
+        if (excludeStr && childIds.includes(excludeStr)) continue;
+
+        const dedupKey = childIds[0] || `${child.syncKey || ''}::${rawName}`;
+        if (seenIds.has(dedupKey)) continue;
+
+        const normChild = normalizeArabicSearchText(rawName);
+        if (!normChild) continue;
+        const childTokens = normChild.split(' ').filter(Boolean);
+
+        let matchType = null;
+        if (normChild === normCandidate) {
+            matchType = 'exact';
+        } else if (
+            candidateTokens.length >= 3 &&
+            childTokens.length >= 3 &&
+            candidateTokens[0] === childTokens[0] &&
+            candidateTokens[1] === childTokens[1] &&
+            candidateTokens[2] === childTokens[2]
+        ) {
+            matchType = 'prefix3';
+        } else if (
+            candidateTokens.length === 2 &&
+            childTokens.length >= 2 &&
+            candidateTokens[0] === childTokens[0] &&
+            candidateTokens[1] === childTokens[1]
+        ) {
+            matchType = 'prefix2';
+        }
+
+        if (matchType) {
+            seenIds.add(dedupKey);
+            results.push({
+                child,
+                matchType,
+                sameClass: Boolean(prefKey && String(child.syncKey || '').trim() === prefKey)
+            });
+        }
+    }
+
+    const rank = { exact: 0, prefix3: 1, prefix2: 2 };
+    return results.sort((a, b) => {
+        if (a.sameClass !== b.sameClass) return a.sameClass ? -1 : 1;
+        if (rank[a.matchType] !== rank[b.matchType]) return rank[a.matchType] - rank[b.matchType];
+        return String(a.child.name || '').localeCompare(String(b.child.name || ''), 'ar');
+    });
+}

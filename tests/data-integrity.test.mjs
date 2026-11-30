@@ -1471,3 +1471,83 @@ test('Mobile image upload hardening: isLikelyImageFile, ChildPhotoPicker sr-only
  assert.ok(childInfoSrc.includes('syncWithCloud'), 'ChildInfo must import syncWithCloud');
  assert.ok(childInfoSrc.includes('syncWithCloud(child.syncKey)'), 'ChildInfo must trigger immediate syncWithCloud(child.syncKey) after updating profilePic');
 });
+
+test('Tombstone revival on re-add, findSimilarActiveChildren, and distinct homonym preservation', async () => {
+ const { findSimilarActiveChildren } = await import('../src/utils/arabicSearch.js');
+ const { sameChild } = await import('../src/utils/childIdentity.js');
+ const { getCanonicalActiveChildren } = await import('../src/utils/churchDataEngine.js');
+
+ // 1. findSimilarActiveChildren: exact, Alef/Ta-Marbuta normalization, 3-token match, exclude self, ignore deleted, same-class priority
+ const roster = [
+  { id: 'c1', syncKey: 'أولى ابتدائي', name: 'مارية جرجس فوزي منصور', birthDate: '2018-05-01', motherPhone: '01200000001', isDeleted: false },
+  { id: 'c2', syncKey: 'تانية ابتدائي', name: 'ماريه جرجس فوزي منصور', birthDate: '2017-03-02', motherPhone: '01200000002', isDeleted: false },
+  { id: 'c3', syncKey: 'أولى ابتدائي', name: 'مينا مجدي عزيز حبيب', isDeleted: false },
+  { id: 'c4', syncKey: 'أولى ابتدائي', name: 'رانيا فرحان شادي ماهر', isDeleted: true },
+  { id: 'c5', syncKey: 'أولى ابتدائي', name: 'أبانوب عادل', isDeleted: false },
+ ];
+
+ const normalizedMatches = findSimilarActiveChildren('ماريه جرجس فوزي منصور', roster, null, 'أولى ابتدائي');
+ assert.equal(normalizedMatches.length, 2, 'Should match both مارية and ماريه across classes');
+ assert.equal(normalizedMatches[0].child.id, 'c1', 'Same-class match must be sorted first');
+ assert.equal(normalizedMatches[0].sameClass, true);
+ assert.equal(normalizedMatches[1].child.id, 'c2');
+
+ // Excludes self on edit
+ const excludingSelf = findSimilarActiveChildren('مارية جرجس فوزي منصور', roster, 'c1', 'أولى ابتدائي');
+ assert.equal(excludingSelf.length, 1);
+ assert.equal(excludingSelf[0].child.id, 'c2');
+
+ // 3-token prefix match
+ const prefix3Matches = findSimilarActiveChildren('مينا مجدي عزيز جرجس', roster, null, 'أولى ابتدائي');
+ assert.equal(prefix3Matches.length, 1);
+ assert.equal(prefix3Matches[0].child.id, 'c3');
+ assert.equal(prefix3Matches[0].matchType, 'prefix3');
+
+ // 2-word exact match with Alef normalization
+ const twoWordMatches = findSimilarActiveChildren('ابانوب عادل', roster, null, 'أولى ابتدائي');
+ assert.equal(twoWordMatches.length, 1);
+ assert.equal(twoWordMatches[0].child.id, 'c5');
+
+ // Ignores deleted records
+ const deletedCheck = findSimilarActiveChildren('رانيا فرحان شادي ماهر', roster, null, 'أولى ابتدائي');
+ assert.equal(deletedCheck.length, 0, 'Deleted children must not trigger active duplicate warning');
+
+ // 2. Two distinct active students with identical names stay distinct when allowDuplicateName is set
+ const homonymA = { id: 'ch_hom_1', cloudId: 'ch_hom_1', syncKey: 'أولى ابتدائي', name: 'رانيا فرحان شادي ماهر', isDeleted: false };
+ const homonymB = { id: 'ch_hom_2', cloudId: 'ch_hom_2', syncKey: 'أولى ابتدائي', name: 'رانيا فرحان شادي ماهر', isDeleted: false, allowDuplicateName: true };
+ assert.equal(sameChild(homonymA, homonymB), false, 'Distinct confirmed homonyms must never collapse into one record');
+ const canonical = getCanonicalActiveChildren([homonymA, homonymB], ['أولى ابتدائي']);
+ assert.equal(canonical.activeChildren.length, 2, 'Both active homonyms must remain visible');
+
+ // 3. Reviving a previously tombstoned student (explicitNewAddition after deletedAt) survives cloud tombstone reconciliation
+ await reset();
+ const deletedAt = Date.now() - 10_000;
+ const cloudTombstone = {
+  id: 'ch_rania_old',
+  cloudId: 'ch_rania_old',
+  syncKey: 'أولى ابتدائي',
+  name: 'رانيا فرحان شادي ماهر',
+  isDeleted: true,
+  deletedAt,
+  deletedBy: 'نورا إسحق مكرم',
+  restoredAt: null,
+  updatedAt: deletedAt
+ };
+ const revivedLocal = {
+  id: 'ch_rania_new',
+  cloudId: 'ch_rania_new',
+  syncKey: 'أولى ابتدائي',
+  name: 'رانيا فرحان شادي ماهر',
+  isDeleted: false,
+  isDirty: true,
+  explicitNewAddition: true,
+  createdAt: new Date(deletedAt + 5000).toISOString(),
+  updatedAt: new Date(deletedAt + 5000).toISOString(),
+  restoredAt: null
+ };
+ await db.children.put(revivedLocal);
+ await reconcileCloudChild(cloudTombstone);
+ const afterReconcile = await db.children.get('ch_rania_new');
+ assert.equal(afterReconcile.isDeleted, false, 'Explicit new addition after deletion must not be wiped by older cloud tombstone');
+ assert.equal(afterReconcile.isDirty, true, 'Revived addition stays dirty until pushed to cloud');
+});

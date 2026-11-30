@@ -24,6 +24,48 @@ const remember = c => {
     localStorage.setItem(REGISTRY, JSON.stringify(entries));
 };
 const localTombstone = c => registryKeys(c).map(k => registry()[k]).filter(Boolean).sort((a, b) => timestamp(b.deletedAt) - timestamp(a.deletedAt))[0];
+
+export const clearLocalChildTombstone = (child) => {
+    if (!child || !child.syncKey) return;
+    const restoredAt = Math.max(Date.now(), timestamp(child.restoredAt), timestamp(child.deletedAt) + 1000);
+    remember({ ...child, isDeleted: false, restoredAt });
+};
+
+export const findDeletedChildTombstone = async (syncKey, name) => {
+    const cleanKey = String(syncKey || '').trim();
+    const normName = normalizeArabicName(name || '');
+    if (!cleanKey || !normName) return null;
+
+    let localDeletedChild = null;
+    try {
+        const classChildren = await db.children.where('syncKey').equals(cleanKey).toArray();
+        localDeletedChild = classChildren
+            .filter(c => c && c.isDeleted === true && normalizeArabicName(c.name || '') === normName)
+            .sort((a, b) => timestamp(b.deletedAt || b.updatedAt) - timestamp(a.deletedAt || a.updatedAt))[0] || null;
+    } catch {
+        localDeletedChild = null;
+    }
+
+    const regTombstone = localTombstone({ syncKey: cleanKey, name });
+    if (!localDeletedChild && !regTombstone) return null;
+
+    const deletedAt = Math.max(
+        timestamp(localDeletedChild?.deletedAt),
+        timestamp(regTombstone?.deletedAt)
+    );
+    return {
+        localDeletedChild,
+        deletedAt,
+        deletedBy: localDeletedChild?.deletedBy || regTombstone?.deletedBy || null
+    };
+};
+
+const isExplicitNewAdditionAfterDeletion = (localChild, deletedRecord) => (
+    Boolean(localChild?.explicitNewAddition) &&
+    Boolean(localChild?.isDirty) &&
+    !localChild?.isDeleted &&
+    timestamp(localChild?.createdAt || localChild?.updatedAt) > timestamp(deletedRecord?.deletedAt)
+);
 export const scopedSyncKeys = () => resolveServantNotificationScope().allowedSyncKeys;
 export const decodeCloudRecord = snapshot => {
     const raw = snapshot.data();
@@ -97,6 +139,7 @@ export const reconcileCloudChildrenBatch = async (cloudRows, deadline = createSy
                 const targets = matches.length ? matches : [{ ...cloud, id: newLocalId }];
                 const deletedIds = new Set();
                 for (const child of targets) {
+                    if (isExplicitNewAdditionAfterDeletion(child, cloud)) continue;
                     if (!deletionWins(cloud, child) || (child.isDeleted && timestamp(child.deletedAt) > timestamp(cloud.deletedAt))) continue;
                     const deleted = { ...child, isDeleted: true, deletedAt: cloud.deletedAt || 0, deletedBy: cloud.deletedBy || 'خادم', updatedAt: cloud.updatedAt || cloud.deletedAt || 0, isDirty: false };
                     remember(deleted);
@@ -180,7 +223,32 @@ export const pushChildSafely = async (child, cloudChildren, deadline = createSyn
     const saved = localTombstone(child);
     const records = [...matching, ...(saved ? [{ ...child, ...saved, isDeleted: true }] : [])];
     const tombstone = records.find(c => deletionWins(c, child));
-    if (!child.isDeleted && tombstone) { await reconcileCloudChild(tombstone, deadline); return; }
+    if (!child.isDeleted && tombstone) {
+        if (isExplicitNewAdditionAfterDeletion(child, tombstone)) {
+            const revivedAt = Math.max(Date.now(), timestamp(tombstone.deletedAt) + 1000);
+            child = {
+                ...child,
+                isDeleted: false,
+                restoredAt: revivedAt,
+                lifecycleDirty: true,
+                deletedAt: tombstone.deletedAt || child.deletedAt || null
+            };
+            clearLocalChildTombstone(child);
+            await localTransaction(deadline, [db.children], async () => {
+                const current = await db.children.get(child.id);
+                if (current && current.updatedAt === child.updatedAt) {
+                    await db.children.update(child.id, {
+                        isDeleted: false,
+                        restoredAt: revivedAt,
+                        lifecycleDirty: true
+                    });
+                }
+            });
+        } else {
+            await reconcileCloudChild(tombstone, deadline);
+            return;
+        }
+    }
     const newer = records.find(c => !c.isDeleted && timestamp(c.restoredAt) > timestamp(child.deletedAt) && child.isDeleted);
     if (newer) { await reconcileCloudChild(newer, deadline); return; }
     const primaryId = child.cloudId || matching.find(c => !c.isDeleted)?.cloudId || child.id;
@@ -224,7 +292,7 @@ export const pushChildSafely = async (child, cloudChildren, deadline = createSyn
     await localTransaction(deadline, [db.children], async () => {
         const current = await db.children.get(child.id);
         deadline.check();
-        if (current && current.updatedAt === child.updatedAt && current.isDeleted === child.isDeleted) await db.children.update(child.id, { isDirty: false, lifecycleDirty: false, cloudId: child.cloudId });
+        if (current && current.updatedAt === child.updatedAt && current.isDeleted === child.isDeleted) await db.children.update(child.id, { isDirty: false, lifecycleDirty: false, explicitNewAddition: false, cloudId: child.cloudId });
     });
 };
 
