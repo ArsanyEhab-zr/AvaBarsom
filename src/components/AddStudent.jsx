@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
     AlertTriangle,
     Camera,
@@ -29,6 +29,7 @@ import { logActivity } from '../utils/activityLogger';
 import { getImpersonatedOsra, resolveUserAccessScope } from '../utils/notificationScopeEngine';
 import { readScopedStorage } from '../utils/tenantConfig';
 import { findSimilarActiveChildren, normalizeArabicSearchText } from '../utils/arabicSearch';
+import { timestamp } from '../utils/childIdentity';
 import useAutoSync from '../hooks/useAutoSync';
 import ChildPhotoPicker from './ChildPhotoPicker';
 
@@ -110,9 +111,16 @@ export function StudentFormModal({
     const [isLocating, setIsLocating] = useState(false);
     const [duplicateWarningMatches, setDuplicateWarningMatches] = useState([]);
     const [isDuplicateWarningOpen, setIsDuplicateWarningOpen] = useState(false);
+    const initializedSessionRef = useRef('');
 
     useEffect(() => {
-        if (!isOpen && !embedded) return;
+        if (!isOpen && !embedded) {
+            initializedSessionRef.current = '';
+            return;
+        }
+        const sessionKey = `${embedded ? 'embedded' : 'modal'}::${editingChild?.id || 'new'}::${resolvedDefaultSyncKey}`;
+        if (initializedSessionRef.current === sessionKey) return;
+        initializedSessionRef.current = sessionKey;
         setForm(buildInitialForm(editingChild, resolvedDefaultSyncKey));
         setDuplicateWarningMatches([]);
         setIsDuplicateWarningOpen(false);
@@ -179,8 +187,12 @@ export function StudentFormModal({
 
         setIsSaving(true);
         try {
-            const nowIso = new Date().toISOString();
+            const nowMs = Math.max(Date.now(), timestamp(editingChild?.updatedAt) + 1);
+            const nowIso = new Date(nowMs).toISOString();
             const bMonth = parseBirthMonth(form.birthDate);
+            const normalizedInputName = normalizeArabicSearchText(trimmedName);
+            const prevEditingName = String(editingChild?.name || '').trim();
+            const isRename = Boolean(editingChild && prevEditingName && normalizeArabicSearchText(prevEditingName) !== normalizedInputName);
             const tombstoneMatch = !allowDuplicateName
                 ? await findDeletedChildTombstone(targetSyncKey, trimmedName)
                 : null;
@@ -190,13 +202,15 @@ export function StudentFormModal({
             const existingDeletedAt = Number(tombstoneMatch?.deletedAt || editingChild?.deletedAt || 0);
             const shouldReviveLifecycle = Boolean(editingChild?.isDeleted || tombstoneMatch);
             const resolvedRestoredAt = shouldReviveLifecycle
-                ? Math.max(Date.now(), existingDeletedAt + 1000)
+                ? Math.max(nowMs, existingDeletedAt + 1000)
                 : (editingChild?.restoredAt || null);
 
             const canonicalPayload = createCanonicalChildRecord({
                 ...(revivedSource || {}),
                 ...(editingChild || {}),
                 name: trimmedName,
+                normalizedName: normalizedInputName,
+                previousName: isRename ? prevEditingName : '',
                 gender: form.gender === 'بنت' ? 'بنت' : 'ولد',
                 birthDate: form.birthDate.trim(),
                 birthMonth: bMonth || editingChild?.birthMonth || null,
@@ -219,7 +233,7 @@ export function StudentFormModal({
                 streak: editingChild ? (editingChild.streak || 0) : (revivedSource?.streak || 0),
                 gotClothes: editingChild ? Boolean(editingChild.gotClothes) : Boolean(revivedSource?.gotClothes),
                 createdAt: editingChild?.createdAt || nowIso,
-                updatedAt: nowIso,
+                updatedAt: nowMs,
                 isDirty: true,
                 isDeleted: false,
                 deletedAt: shouldReviveLifecycle ? (existingDeletedAt || null) : null,
@@ -294,10 +308,13 @@ export function StudentFormModal({
         if (nameChanged) {
             try {
                 const allChildren = await db.children.toArray();
+                const selfExcludeIds = editingChild
+                    ? [editingChild.id, editingChild.cloudId, ...(Array.isArray(editingChild.aliasIds) ? editingChild.aliasIds : [])].filter(Boolean)
+                    : null;
                 const matches = findSimilarActiveChildren(
                     trimmedName,
                     allChildren,
-                    editingChild?.id || null,
+                    selfExcludeIds,
                     targetSyncKey
                 );
                 if (matches.length > 0) {

@@ -1551,3 +1551,88 @@ test('Tombstone revival on re-add, findSimilarActiveChildren, and distinct homon
  assert.equal(afterReconcile.isDeleted, false, 'Explicit new addition after deletion must not be wiped by older cloud tombstone');
  assert.equal(afterReconcile.isDirty, true, 'Revived addition stays dirty until pushed to cloud');
 });
+
+test('Editing student name from 2-part to 4-part persists across stale cloud reconciliation without reverting or duplicating', async () => {
+ const { findSimilarActiveChildren, normalizeArabicSearchText } = await import('../src/utils/arabicSearch.js');
+ const { createCanonicalChildRecord, getCanonicalActiveChildren } = await import('../src/utils/churchDataEngine.js');
+
+ await reset();
+ const syncKey = 'أولى ابتدائي';
+ const t1 = Date.now() - 60_000;
+
+ // 1. Create initial student with 2-part name
+ const initialChild = createCanonicalChildRecord({
+  id: 'ch_maria_2part',
+  cloudId: 'ch_maria_2part',
+  name: 'ماريا ماجد',
+  gender: 'بنت',
+  syncKey,
+  createdAt: new Date(t1).toISOString(),
+  updatedAt: t1,
+  isDirty: false,
+  isDeleted: false,
+  restoredAt: t1 - 5000
+ }, syncKey);
+ await db.children.put(initialChild);
+
+ // 2. Edit the exact student from 2-part -> 4-part name
+ const newName = 'ماريا ماجد عزيز جرجس';
+ const allBeforeSave = await db.children.toArray();
+ const selfMatches = findSimilarActiveChildren(
+  newName,
+  allBeforeSave,
+  [initialChild.id, initialChild.cloudId, ...(initialChild.aliasIds || [])],
+  syncKey
+ );
+ assert.equal(selfMatches.length, 0, 'Editing a student from 2-part to 4-part must never trigger a false duplicate warning against self');
+
+ const t2 = Math.max(Date.now(), t1 + 1000);
+ const editedChild = createCanonicalChildRecord({
+  ...initialChild,
+  name: newName,
+  normalizedName: normalizeArabicSearchText(newName),
+  previousName: initialChild.name,
+  updatedAt: t2,
+  isDirty: true,
+  isDeleted: false
+ }, syncKey);
+ await db.children.put(editedChild);
+
+ // 3. Cloud still holds stale 2-part record (even with restoredAt > 0!) -> reconcileCloudChild must NOT revert or clear isDirty
+ const staleCloudTwoPart = {
+  id: 'ch_maria_2part',
+  cloudId: 'ch_maria_2part',
+  syncKey,
+  name: 'ماريا ماجد',
+  gender: 'بنت',
+  isDeleted: false,
+  restoredAt: t1 - 5000,
+  updatedAt: t1
+ };
+ await reconcileCloudChild(staleCloudTwoPart);
+
+ const afterStaleReconcile = await db.children.where('syncKey').equals(syncKey).toArray();
+ const activeAfterStale = getCanonicalActiveChildren(afterStaleReconcile, [syncKey]).activeChildren;
+ assert.equal(activeAfterStale.length, 1, 'Zero duplicate records may be created during 2-part -> 4-part edit');
+ assert.equal(activeAfterStale[0].name, newName, 'Edited 4-part name must win over stale cloud 2-part name');
+ assert.equal(activeAfterStale[0].isDirty, true, 'Dirty flag must remain true until the 4-part edit is actually pushed to Firestore');
+
+ // 4. Subsequent cloud pull with synced 4-part name settles cleanly into 1 record
+ const syncedCloudFourPart = {
+  id: 'ch_maria_2part',
+  cloudId: 'ch_maria_2part',
+  syncKey,
+  name: newName,
+  gender: 'بنت',
+  isDeleted: false,
+  restoredAt: t1 - 5000,
+  updatedAt: t2 + 1000
+ };
+ await reconcileCloudChild(syncedCloudFourPart);
+
+ const afterSyncedPull = await db.children.where('syncKey').equals(syncKey).toArray();
+ const activeAfterSynced = getCanonicalActiveChildren(afterSyncedPull, [syncKey]).activeChildren;
+ assert.equal(activeAfterSynced.length, 1, 'Single clean record remains after synced 4-part pull');
+ assert.equal(activeAfterSynced[0].name, newName, 'Synced 4-part name persists cleanly');
+ assert.equal(activeAfterSynced[0].isDirty, false, 'Clean synced record settles with isDirty: false');
+});

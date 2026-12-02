@@ -203,7 +203,11 @@ export function findSimilarActiveChildren(candidateName = '', activeChildren = [
     const candidateTokens = normCandidate.split(' ').filter(Boolean);
     if (candidateTokens.length < 2) return [];
 
-    const excludeStr = excludeChildId != null && String(excludeChildId).trim() !== '' ? String(excludeChildId).trim() : '';
+    const excludeSet = new Set(
+        (Array.isArray(excludeChildId) ? excludeChildId : [excludeChildId])
+            .filter((v) => v != null && String(v).trim() !== '')
+            .map((v) => String(v).trim())
+    );
     const prefKey = String(preferredSyncKey || '').trim();
     const results = [];
     const seenIds = new Set();
@@ -219,7 +223,7 @@ export function findSimilarActiveChildren(candidateName = '', activeChildren = [
             ...(Array.isArray(child.aliasIds) ? child.aliasIds : [])
         ].filter((v) => v != null && String(v).trim() !== '').map(String);
 
-        if (excludeStr && childIds.includes(excludeStr)) continue;
+        if (excludeSet.size > 0 && childIds.some((cid) => excludeSet.has(cid))) continue;
 
         const dedupKey = childIds[0] || `${child.syncKey || ''}::${rawName}`;
         if (seenIds.has(dedupKey)) continue;

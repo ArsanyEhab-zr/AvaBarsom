@@ -86,7 +86,7 @@ const envelope = c => ({ payload: encryptData(JSON.parse(JSON.stringify(c))), is
 export const mergeChildRecordsPreservingPhoto = (existingLocal = null, incomingCloud = {}) => {
     const localTime = timestamp(existingLocal?.updatedAt);
     const cloudTime = timestamp(incomingCloud?.updatedAt);
-    const localWins = Boolean(existingLocal?.isDirty && localTime > cloudTime);
+    const localWins = Boolean(existingLocal?.isDirty && localTime >= cloudTime);
     const winner = localWins ? existingLocal : incomingCloud;
     const loser = localWins ? incomingCloud : existingLocal;
 
@@ -158,7 +158,7 @@ export const reconcileCloudChildrenBatch = async (cloudRows, deadline = createSy
                 remember(cloud);
                 const match = matches.find(c => String(c.cloudId || c.id) === String(cloud.cloudId)) || matches[0];
                 if (matches.some(c => deletionWins(c, cloud))) continue;
-                if (match?.isDirty && timestamp(cloud.restoredAt) <= timestamp(match.deletedAt)) continue;
+                if (match?.isDirty && timestamp(match.updatedAt) >= timestamp(cloud.updatedAt) && timestamp(cloud.restoredAt) <= timestamp(match.deletedAt)) continue;
                 const cloudIds = [...new Set([cloud.cloudId, ...matches.flatMap(c => [c.cloudId, ...(c.cloudIds || [])])].filter(Boolean).map(String))].sort();
                 const merged = mergeChildRecordsPreservingPhoto(match, cloud);
                 await save({
@@ -167,7 +167,7 @@ export const reconcileCloudChildrenBatch = async (cloudRows, deadline = createSy
                     aliasIds: [...new Set([...childAliases(merged), ...childAliases(cloud), ...matches.flatMap(childAliases)])].sort(),
                     cloudIds,
                     cloudId: cloudIds[0],
-                    isDirty: false
+                    isDirty: Boolean(merged.isDirty)
                 });
             }
         }
@@ -271,11 +271,12 @@ export const pushChildSafely = async (child, cloudChildren, deadline = createSyn
     }
     child = { ...child, cloudId: String(primaryId), ...(ensuredQrId ? { qrId: ensuredQrId } : {}), profilePic: preparedProfilePic };
     const docIds = [...new Set([String(primaryId), ...matching.map(c => String(c.cloudId || c.id))])];
+    const activeMatchingDocIds = [...new Set([String(primaryId), ...matching.filter(c => !c.isDeleted).map(c => String(c.cloudId || c.id))])];
     const explicitRestore = child.lifecycleDirty === true && !!child.restoredAt && !child.isDeleted;
-    const targets = child.isDeleted || explicitRestore ? docIds : [String(primaryId)];
+    const targets = child.isDeleted || explicitRestore ? docIds : activeMatchingDocIds;
     for (const id of targets) {
         const cloudSafePic = (preparedProfilePic.startsWith('data:') && preparedProfilePic.length > 80000) ? '' : preparedProfilePic;
-        const data = envelope({ ...child, profilePic: cloudSafePic, cloudId: id, isDirty: false, lifecycleDirty: false });
+        const data = envelope({ ...child, profilePic: cloudSafePic, cloudId: id, isDirty: false, lifecycleDirty: false, previousName: '' });
         // Ordinary edits/creations never clear lifecycle fields in a merge. A
         // deletion arriving after our snapshot keeps its top-level tombstone.
         if (!child.isDeleted && !explicitRestore) {
@@ -283,16 +284,31 @@ export const pushChildSafely = async (child, cloudChildren, deadline = createSyn
         }
         await deadline.run(() => setDoc(doc(firestore, 'Osras', child.syncKey, 'children', id), data, { merge: true }));
     }
+    const prevNormName = child.previousName ? normalizeArabicName(child.previousName) : '';
+    const currNormName = normalizeArabicName(child.name || String(primaryId));
+    const nameChanged = Boolean(prevNormName && currNormName && prevNormName !== currNormName);
     if (child.isDeleted || explicitRestore) {
-        const identityRef = doc(firestore, 'Osras', child.syncKey, 'childIdentities', encodeURIComponent(normalizeArabicName(child.name || String(primaryId))));
-        await deadline.run(() => setDoc(identityRef, envelope({ ...child, isDirty: false, lifecycleDirty: false }), { merge: true }));
+        const identityRef = doc(firestore, 'Osras', child.syncKey, 'childIdentities', encodeURIComponent(currNormName));
+        await deadline.run(() => setDoc(identityRef, envelope({ ...child, isDirty: false, lifecycleDirty: false, previousName: '' }), { merge: true }));
+    } else if (nameChanged) {
+        // If an old childIdentities document existed under the prior 2-part name, update it with the new 4-part name
+        // so subsequent cloud pulls never re-inject the stale 2-part name.
+        const matchingOldIdentity = cloudChildren.find(c => !c.isDeleted && normalizeArabicName(c.name || '') === prevNormName && sameChild(c, child));
+        if (matchingOldIdentity) {
+            const oldIdentityRef = doc(firestore, 'Osras', child.syncKey, 'childIdentities', encodeURIComponent(prevNormName));
+            const cleanData = envelope({ ...child, isDirty: false, lifecycleDirty: false, previousName: '' });
+            for (const field of ['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy']) delete cleanData[field];
+            await deadline.run(() => setDoc(oldIdentityRef, cleanData, { merge: true })).catch(() => {});
+        }
     }
     deadline.check();
     remember(child);
     await localTransaction(deadline, [db.children], async () => {
         const current = await db.children.get(child.id);
         deadline.check();
-        if (current && current.updatedAt === child.updatedAt && current.isDeleted === child.isDeleted) await db.children.update(child.id, { isDirty: false, lifecycleDirty: false, explicitNewAddition: false, cloudId: child.cloudId });
+        if (current && current.updatedAt === child.updatedAt && current.isDeleted === child.isDeleted) {
+            await db.children.update(child.id, { isDirty: false, lifecycleDirty: false, explicitNewAddition: false, previousName: '', cloudId: child.cloudId });
+        }
     });
 };
 
@@ -388,12 +404,19 @@ export const syncClass = (key, parentDeadline) => {
     return task;
 };
 
-export const syncWithCloud = (syncKey) => {
-    if (!syncKey) return Promise.resolve({ success: false });
-    return syncClass(syncKey).catch(err => {
+export const syncWithCloud = async (syncKey) => {
+    if (!syncKey) return { success: false };
+    try {
+        // If an older background sync for this class is currently in-flight, wait for it to finish
+        // and then run a fresh syncClass so any newly saved dirty edits are guaranteed to be pushed.
+        if (inFlight.has(syncKey)) {
+            await inFlight.get(syncKey).catch(() => {});
+        }
+        return await syncClass(syncKey);
+    } catch (err) {
         console.warn(`[Sync] Single class sync warning (${syncKey}):`, err?.message || err);
         return { success: false, syncKey, error: err?.message };
-    });
+    }
 };
 
 const scopedFlights = new Map();
