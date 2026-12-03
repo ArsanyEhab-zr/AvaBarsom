@@ -7,10 +7,12 @@ import {
     GraduationCap,
     HeartHandshake,
     Loader2,
+    Lock,
     Map,
     MapPin,
     MessageCircle,
     Phone,
+    RotateCcw,
     Save,
     StickyNote,
     Upload,
@@ -111,11 +113,14 @@ export function StudentFormModal({
     const [isLocating, setIsLocating] = useState(false);
     const [duplicateWarningMatches, setDuplicateWarningMatches] = useState([]);
     const [isDuplicateWarningOpen, setIsDuplicateWarningOpen] = useState(false);
+    const [isRenameEnabled, setIsRenameEnabled] = useState(false);
     const initializedSessionRef = useRef('');
+    const nameInputRef = useRef(null);
 
     useEffect(() => {
         if (!isOpen && !embedded) {
             initializedSessionRef.current = '';
+            setIsRenameEnabled(false);
             return;
         }
         const sessionKey = `${embedded ? 'embedded' : 'modal'}::${editingChild?.id || 'new'}::${resolvedDefaultSyncKey}`;
@@ -124,6 +129,7 @@ export function StudentFormModal({
         setForm(buildInitialForm(editingChild, resolvedDefaultSyncKey));
         setDuplicateWarningMatches([]);
         setIsDuplicateWarningOpen(false);
+        setIsRenameEnabled(false);
     }, [isOpen, embedded, editingChild, resolvedDefaultSyncKey]);
 
     if (!embedded && !isOpen) return null;
@@ -259,16 +265,24 @@ export function StudentFormModal({
             );
 
             let syncedOnline = false;
+            let syncErrorMessage = '';
+            let syncErrorCode = '';
+            let syncTimedOut = false;
             const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
             if (isOnlineNow) {
                 try {
                     const syncRes = await Promise.race([
-                        syncWithCloud(targetSyncKey),
-                        new Promise((resolve) => setTimeout(() => resolve({ success: false, timedOut: true }), 10000))
+                        syncWithCloud(targetSyncKey, { targetChildId: canonicalPayload.id }),
+                        new Promise((resolve) => setTimeout(() => resolve({ success: false, timedOut: true }), 12000))
                     ]);
                     syncedOnline = Boolean(syncRes?.success);
+                    syncTimedOut = Boolean(syncRes?.timedOut);
+                    syncErrorMessage = syncRes?.error || '';
+                    syncErrorCode = syncRes?.errorCode || '';
                 } catch (syncErr) {
-                    console.warn('Immediate cloud sync deferred:', syncErr?.message || syncErr);
+                    console.warn('Immediate cloud sync error:', syncErr?.message || syncErr);
+                    syncErrorMessage = syncErr?.message || '';
+                    syncErrorCode = syncErr?.code || '';
                 }
             }
             if (!syncedOnline) {
@@ -276,10 +290,18 @@ export function StudentFormModal({
             }
 
             if (onSaved) onSaved(canonicalPayload);
-            if (onClose) onClose();
             if (syncedOnline) {
-                alert(editingChild ? 'تم تحديث ومزامنة بيانات المخدوم بنجاح!' : 'تم حفظ ومزامنة المخدوم بنجاح!');
+                if (onClose) onClose();
+                if (editingChild) {
+                    alert(isRename ? 'تم تغيير اسم المخدوم ومزامنته على السحابة بنجاح!' : 'تم تحديث ومزامنة بيانات المخدوم بنجاح!');
+                } else {
+                    alert('تم حفظ ومزامنة المخدوم بنجاح!');
+                }
+            } else if (isOnlineNow && !syncTimedOut && (syncErrorMessage || syncErrorCode)) {
+                const detail = [syncErrorCode, syncErrorMessage].filter(Boolean).join(' — ');
+                alert(`تعذر تأكيد الحفظ على السحابة (${detail}). تم حفظ التعديل محلياً وسنعيد المحاولة تلقائياً.`);
             } else {
+                if (onClose) onClose();
                 alert('تم الحفظ محلياً على جهازك — سيتم الرفع للسحابة تلقائياً عند استقرار الإنترنت.');
             }
         } catch (err) {
@@ -388,16 +410,65 @@ export function StudentFormModal({
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="space-y-1.5 md:col-span-2">
-                            <label className="text-xs font-black text-[#5E5242] block">الاسم الرباعي للمخدوم *</label>
-                            <input
-                                type="text"
-                                required
-                                value={form.name}
-                                onChange={(e) => setForm(prev => ({ ...prev, name: e.target.value }))}
-                                placeholder="مثال: أبانوب عماد لطفي جرجس"
-                                className="w-full px-4 py-3.5 rounded-2xl coptic-cream-input font-bold text-[#1B2A59] text-sm"
-                            />
+                        <div className="space-y-2 md:col-span-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label className="text-xs font-black text-[#5E5242] block">الاسم الرباعي للمخدوم *</label>
+                                {editingChild && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            if (isRenameEnabled) {
+                                                setIsRenameEnabled(false);
+                                                setForm(prev => ({ ...prev, name: editingChild.name || '' }));
+                                            } else {
+                                                setIsRenameEnabled(true);
+                                                requestAnimationFrame(() => {
+                                                    nameInputRef.current?.focus();
+                                                });
+                                            }
+                                        }}
+                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer border ${
+                                            isRenameEnabled
+                                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
+                                                : 'bg-[#1B2A59] hover:bg-[#142047] text-[#F4D078] border-[#C8942E]/60 shadow-xs'
+                                        }`}
+                                    >
+                                        {isRenameEnabled ? <RotateCcw size={12} /> : <Edit3 size={12} />}
+                                        <span>{isRenameEnabled ? 'إلغاء تغيير الاسم' : 'تغيير اسم المخدوم'}</span>
+                                    </button>
+                                )}
+                            </div>
+
+                            {editingChild && isRenameEnabled && (
+                                <div className="rounded-2xl bg-amber-50 border border-[#C8942E]/60 px-3.5 py-2.5 text-[11px] font-black text-[#6E4B14] leading-relaxed flex items-start gap-2">
+                                    <Edit3 size={14} className="text-[#9E7628] shrink-0 mt-0.5" />
+                                    <span>
+                                        تعديل الاسم الحالي: <strong className="text-[#1B2A59]">{editingChild.name}</strong> ← اكتب الاسم الرباعي الجديد
+                                    </span>
+                                </div>
+                            )}
+
+                            <div className="relative">
+                                <input
+                                    ref={nameInputRef}
+                                    type="text"
+                                    required
+                                    readOnly={Boolean(editingChild && !isRenameEnabled)}
+                                    value={form.name}
+                                    onChange={(e) => setForm(prev => ({ ...prev, name: e.target.value }))}
+                                    placeholder="مثال: أبانوب عماد لطفي جرجس"
+                                    className={`w-full px-4 py-3.5 rounded-2xl font-bold text-[#1B2A59] text-sm transition-all ${
+                                        editingChild && !isRenameEnabled
+                                            ? 'bg-[#F5EFE2] border border-[#DFC48F] text-[#4A3F32] pl-10 cursor-not-allowed'
+                                            : editingChild && isRenameEnabled
+                                                ? 'bg-white border-2 border-[#C8942E] ring-2 ring-[#C8942E]/25 shadow-xs'
+                                                : 'coptic-cream-input'
+                                    }`}
+                                />
+                                {editingChild && !isRenameEnabled && (
+                                    <Lock size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#8C7D68]" />
+                                )}
+                            </div>
                         </div>
 
                         <div className="space-y-1.5">

@@ -1636,3 +1636,144 @@ test('Editing student name from 2-part to 4-part persists across stale cloud rec
  assert.equal(activeAfterSynced[0].name, newName, 'Synced 4-part name persists cleanly');
  assert.equal(activeAfterSynced[0].isDirty, false, 'Clean synced record settles with isDirty: false');
 });
+
+test('Firestore rule-compliance envelope check, end-to-end rename with stale childIdentities, and failure honesty', async () => {
+ const fs = await import('node:fs');
+ const path = await import('node:path');
+ const { buildFirestoreChildEnvelope, syncWithCloud, reconcileCloudChildrenBatch } = await import('../src/db/childSync.js');
+ const { network } = await import('./sync-mocks.mjs');
+ const { normalizeArabicSearchText } = await import('../src/utils/arabicSearch.js');
+
+ // 1. Parse real firestore.rules allowlist for isValidEncryptedChildEnvelope
+ const rulesText = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
+ const envFnMatch = rulesText.match(/function isValidEncryptedChildEnvelope\(data\)\s*\{[\s\S]*?hasOnlyAllowedFields\(\[([\s\S]*?)\]\)/);
+ assert.ok(envFnMatch, 'firestore.rules must define isValidEncryptedChildEnvelope');
+ const allowedKeys = new Set(
+  [...envFnMatch[1].matchAll(/'([^']+)'/g)].map(m => m[1])
+ );
+ assert.deepEqual(
+  [...allowedKeys].sort(),
+  ['deletedAt', 'deletedBy', 'isDeleted', 'payload', 'restoredAt', 'restoredBy', 'updatedAt']
+ );
+
+ const sampleRenamedChild = createCanonicalChildRecord({
+  id: 'ch_rule_check',
+  cloudId: 'ch_rule_check',
+  name: 'ميرولا مجدي ماهر مكرم',
+  normalizedName: normalizeArabicSearchText('ميرولا مجدي ماهر مكرم'),
+  previousName: 'ميرولا مجدي',
+  syncKey: 'class-A',
+  updatedAt: Date.now(),
+  isDirty: true,
+  lifecycleDirty: false,
+  explicitNewAddition: false,
+  _sourceCollection: 'children',
+  _docId: 'ch_rule_check'
+ }, 'class-A');
+
+ // Ordinary rename envelope: ONLY payload + updatedAt
+ const editEnvelope = buildFirestoreChildEnvelope(sampleRenamedChild, { includeLifecycle: false });
+ for (const k of Object.keys(editEnvelope)) {
+  assert.ok(allowedKeys.has(k), `Disallowed top-level Firestore key on rename: ${k}`);
+ }
+ assert.deepEqual(Object.keys(editEnvelope).sort(), ['payload', 'updatedAt']);
+ assert.equal(typeof editEnvelope.updatedAt, 'number');
+ assert.ok(editEnvelope.updatedAt > 0);
+ // Local-only transient fields stripped from inner payload
+ assert.equal(editEnvelope.payload.previousName, undefined);
+ assert.equal(editEnvelope.payload.explicitNewAddition, undefined);
+ assert.equal(editEnvelope.payload._sourceCollection, undefined);
+ assert.equal(editEnvelope.payload._docId, undefined);
+
+ // Lifecycle restore envelope: strict types for nullable numbers & bounded strings
+ const restoreEnvelope = buildFirestoreChildEnvelope(
+  { ...sampleRenamedChild, isDeleted: false, deletedAt: '2026-11-30T10:00:00.000Z', restoredAt: Date.now(), deletedBy: 'خادم' },
+  { includeLifecycle: true }
+ );
+ for (const k of Object.keys(restoreEnvelope)) {
+  assert.ok(allowedKeys.has(k), `Disallowed top-level Firestore key on restore: ${k}`);
+ }
+ assert.equal(typeof restoreEnvelope.isDeleted, 'boolean');
+ assert.equal(typeof restoreEnvelope.deletedAt, 'number');
+ assert.equal(typeof restoreEnvelope.restoredAt, 'number');
+ assert.equal(typeof restoreEnvelope.deletedBy, 'string');
+ assert.equal(restoreEnvelope.restoredBy, null);
+
+ // 2. End-to-end in-memory rename lifecycle: 2-part -> 4-part WITH stale childIdentities 2-part doc
+ await reset();
+ navigator.onLine = true;
+ const t1 = Date.now() - 120_000;
+ const initialTwoPart = createCanonicalChildRecord({
+  id: 'ch_merola_1',
+  cloudId: 'ch_merola_1',
+  name: 'ميرولا مجدي',
+  gender: 'بنت',
+  syncKey: 'class-A',
+  updatedAt: t1,
+  isDirty: false
+ }, 'class-A');
+ await db.children.put(initialTwoPart);
+ // Seed mock cloud with BOTH children/{id} AND an older childIdentities/{2-part} doc
+ remote.set('Osras/class-A/children/ch_merola_1', buildFirestoreChildEnvelope(initialTwoPart, { includeLifecycle: false }));
+ remote.set(
+  `Osras/class-A/childIdentities/${encodeURIComponent('ميرولا مجدي')}`,
+  buildFirestoreChildEnvelope(initialTwoPart, { includeLifecycle: false })
+ );
+
+ // Perform explicit rename to 4-part name
+ const t2 = Date.now();
+ const renamedFourPart = createCanonicalChildRecord({
+  ...initialTwoPart,
+  name: 'ميرولا مجدي ماهر مكرم',
+  normalizedName: normalizeArabicSearchText('ميرولا مجدي ماهر مكرم'),
+  previousName: 'ميرولا مجدي',
+  updatedAt: t2,
+  isDirty: true
+ }, 'class-A');
+ await db.children.put(renamedFourPart);
+
+ const syncOk = await syncWithCloud('class-A', { targetChildId: 'ch_merola_1' });
+ assert.equal(syncOk.success, true, 'Rename push to mock Firestore must succeed');
+
+ // Verify mock cloud doc updated to 4-part AND stale childIdentities doc also updated
+ const pushedChildDoc = remote.get('Osras/class-A/children/ch_merola_1');
+ assert.equal(pushedChildDoc.payload.name, 'ميرولا مجدي ماهر مكرم');
+ const pushedIdDoc = remote.get(`Osras/class-A/childIdentities/${encodeURIComponent('ميرولا مجدي')}`);
+ assert.equal(pushedIdDoc.payload.name, 'ميرولا مجدي ماهر مكرم');
+
+ // Even if an older stale 2-part childIdentities snapshot (T1) later arrives while local is clean (isDirty: false),
+ // reconciliation MUST NOT revert the newer 4-part name (T2)!
+ await reconcileCloudChildrenBatch([
+  { ...initialTwoPart, syncKey: 'class-A', cloudId: 'ch_merola_1', updatedAt: t1, _sourceCollection: 'childIdentities' }
+ ]);
+ const finalChildren = getCanonicalActiveChildren(await db.children.where('syncKey').equals('class-A').toArray(), ['class-A']).activeChildren;
+ assert.equal(finalChildren.length, 1, 'Exactly 1 active record must exist (zero duplicates/ghosts)');
+ assert.equal(finalChildren[0].name, 'ميرولا مجدي ماهر مكرم', 'Newer 4-part name must NEVER revert to older 2-part record');
+ assert.equal(finalChildren[0].isDirty, false);
+
+ // 3. Failure Honesty Test: if Firestore rejects the write, syncWithCloud reports failure honestly
+ const t3 = t2 + 5000;
+ await db.children.put({ ...finalChildren[0], name: 'ميرولا مجدي ماهر مكرم جرجس', updatedAt: t3, isDirty: true });
+ const prevWriteHook = network.write;
+ network.write = async () => {
+  const err = new Error('Missing or insufficient permissions');
+  err.code = 'permission-denied';
+  throw err;
+ };
+ try {
+  const failedRes = await syncWithCloud('class-A', { targetChildId: 'ch_merola_1' });
+  assert.equal(failedRes.success, false, 'Rejected Firestore write must never report success');
+  assert.equal(failedRes.errorCode, 'permission-denied');
+  assert.ok(String(failedRes.error || '').includes('permissions'));
+  const stillDirty = await db.children.get('ch_merola_1');
+  assert.equal(stillDirty.isDirty, true, 'Failed write must remain isDirty: true locally');
+  assert.equal(stillDirty.name, 'ميرولا مجدي ماهر مكرم جرجس');
+ } finally {
+  network.write = prevWriteHook;
+ }
+
+ // 4. Explicit rename UI control exists in AddStudent.jsx
+ const addStudentSrc = fs.readFileSync(path.resolve('src/components/AddStudent.jsx'), 'utf8');
+ assert.ok(addStudentSrc.includes('تغيير اسم المخدوم'), 'AddStudent must expose explicit تغيير اسم المخدوم toggle in Edit mode');
+ assert.ok(addStudentSrc.includes('targetChildId: canonicalPayload.id'), 'AddStudent must verify cloud confirmation for the edited child');
+});

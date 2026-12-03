@@ -73,20 +73,83 @@ export const decodeCloudRecord = snapshot => {
     if (!payload) throw new Error(`تعذر قراءة المستند ${snapshot.id}`);
     // Top-level lifecycle metadata overrides legacy encrypted payloads.
     const lifecycle = Object.fromEntries(['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy', 'updatedAt'].filter(k => raw[k] !== undefined).map(k => [k, raw[k]]));
-    return { ...payload, ...lifecycle, cloudId: snapshot.ref.parent.id === 'childIdentities' ? (payload.cloudId || payload.id) : snapshot.id, syncKey: snapshot.ref.parent.parent.id };
+    const sourceCollection = snapshot.ref?.parent?.id || 'children';
+    return {
+        ...payload,
+        ...lifecycle,
+        cloudId: sourceCollection === 'childIdentities' ? (payload.cloudId || payload.id) : snapshot.id,
+        syncKey: snapshot.ref.parent.parent.id,
+        _sourceCollection: sourceCollection,
+        _docId: snapshot.id
+    };
 };
-const envelope = c => ({ payload: encryptData(JSON.parse(JSON.stringify(c))), isDeleted: !!c.isDeleted,
-    deletedAt: c.deletedAt || null, deletedBy: c.deletedBy || null, restoredAt: c.restoredAt || null,
-    restoredBy: c.restoredBy || null, updatedAt: c.updatedAt || 0 });
+
+const toNullableNumber = (value) => {
+    if (value == null || value === '') return null;
+    const num = typeof value === 'number' ? value : timestamp(value);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+};
+
+const toNullableBoundedString = (value, maxLen = 150) => {
+    if (value == null || value === '') return null;
+    const str = String(value).trim();
+    return str ? str.slice(0, maxLen) : null;
+};
+
+/**
+ * Builds a Firestore envelope strictly compliant with `isValidEncryptedChildEnvelope`
+ * in `firestore.rules` (L312-327). Strips local-only flags from the encrypted payload
+ * and enforces strict allowlisted top-level keys and types.
+ */
+export const buildFirestoreChildEnvelope = (child, { includeLifecycle = false } = {}) => {
+    const {
+        isDirty: _dropDirty,
+        lifecycleDirty: _dropLifecycleDirty,
+        explicitNewAddition: _dropExplicitNew,
+        previousName: _dropPrevName,
+        _sourceCollection: _dropSrcCol,
+        _docId: _dropDocId,
+        ...cleanPayload
+    } = (child || {});
+    const safeUpdatedAt = toNullableNumber(child?.updatedAt) ?? Date.now();
+    const sanitizedInner = JSON.parse(JSON.stringify({
+        ...cleanPayload,
+        updatedAt: safeUpdatedAt,
+        isDirty: false,
+        lifecycleDirty: false
+    }));
+    const docData = {
+        payload: encryptData(sanitizedInner),
+        updatedAt: safeUpdatedAt
+    };
+    if (includeLifecycle) {
+        docData.isDeleted = Boolean(child?.isDeleted);
+        docData.deletedAt = toNullableNumber(child?.deletedAt);
+        docData.deletedBy = toNullableBoundedString(child?.deletedBy, 150);
+        docData.restoredAt = toNullableNumber(child?.restoredAt);
+        docData.restoredBy = toNullableBoundedString(child?.restoredBy, 150);
+    }
+    return docData;
+};
+
+const envelope = c => buildFirestoreChildEnvelope(c, { includeLifecycle: true });
 
 /**
  * Field-level timestamp-aware child merge that always preserves a valid `profilePic`
  * (preventing blank cloud fields from wiping a local/CDN avatar) and canonical `qrId`/`cloudId`.
+ * Guarantees a newer local record (or a dirty local edit with localTime >= cloudTime)
+ * is NEVER reverted by an older cloud snapshot or stale `childIdentities` document.
  */
 export const mergeChildRecordsPreservingPhoto = (existingLocal = null, incomingCloud = {}) => {
     const localTime = timestamp(existingLocal?.updatedAt);
     const cloudTime = timestamp(incomingCloud?.updatedAt);
-    const localWins = Boolean(existingLocal?.isDirty && localTime >= cloudTime);
+    const localWins = Boolean(
+        existingLocal &&
+        (
+            (existingLocal.isDirty && localTime >= cloudTime) ||
+            (!existingLocal.isDirty && localTime > cloudTime)
+        )
+    );
     const winner = localWins ? existingLocal : incomingCloud;
     const loser = localWins ? incomingCloud : existingLocal;
 
@@ -106,7 +169,7 @@ export const mergeChildRecordsPreservingPhoto = (existingLocal = null, incomingC
         qrId: resolvedQrId,
         profilePic: resolvedPhoto,
         isDeleted: false,
-        isDirty: localWins
+        isDirty: Boolean(existingLocal?.isDirty && localWins)
     };
 };
 
@@ -127,7 +190,12 @@ export const reconcileCloudChildrenBatch = async (cloudRows, deadline = createSy
             if (JSON.stringify(child) !== JSON.stringify(children.get(child.id))) await db.children.put(child);
             children.set(child.id, child);
         };
-        for (const cloud of [...cloudRows].sort((a, b) => Number(a.isDeleted) - Number(b.isDeleted))) {
+        const orderedCloudRows = [...cloudRows].sort((a, b) => {
+            const delDiff = Number(Boolean(a.isDeleted)) - Number(Boolean(b.isDeleted));
+            if (delDiff !== 0) return delDiff;
+            return timestamp(a.updatedAt) - timestamp(b.updatedAt);
+        });
+        for (const cloud of orderedCloudRows) {
             deadline.check();
             if (cloud.syncKey !== key) continue;
             const savedTombstone = localTombstone(cloud);
@@ -161,8 +229,9 @@ export const reconcileCloudChildrenBatch = async (cloudRows, deadline = createSy
                 if (match?.isDirty && timestamp(match.updatedAt) >= timestamp(cloud.updatedAt) && timestamp(cloud.restoredAt) <= timestamp(match.deletedAt)) continue;
                 const cloudIds = [...new Set([cloud.cloudId, ...matches.flatMap(c => [c.cloudId, ...(c.cloudIds || [])])].filter(Boolean).map(String))].sort();
                 const merged = mergeChildRecordsPreservingPhoto(match, cloud);
+                const { _sourceCollection: _sCol, _docId: _dId, ...cleanMerged } = merged;
                 await save({
-                    ...merged,
+                    ...cleanMerged,
                     id: match?.id ?? newLocalId,
                     aliasIds: [...new Set([...childAliases(merged), ...childAliases(cloud), ...matches.flatMap(childAliases)])].sort(),
                     cloudIds,
@@ -270,35 +339,46 @@ export const pushChildSafely = async (child, cloudChildren, deadline = createSyn
         }
     }
     child = { ...child, cloudId: String(primaryId), ...(ensuredQrId ? { qrId: ensuredQrId } : {}), profilePic: preparedProfilePic };
-    const docIds = [...new Set([String(primaryId), ...matching.map(c => String(c.cloudId || c.id))])];
-    const activeMatchingDocIds = [...new Set([String(primaryId), ...matching.filter(c => !c.isDeleted).map(c => String(c.cloudId || c.id))])];
+    const docIds = [...new Set([String(primaryId), ...matching.filter(c => c._sourceCollection !== 'childIdentities').map(c => String(c.cloudId || c.id))])];
+    const activeMatchingDocIds = [...new Set([String(primaryId), ...matching.filter(c => !c.isDeleted && c._sourceCollection !== 'childIdentities').map(c => String(c.cloudId || c.id))])];
     const explicitRestore = child.lifecycleDirty === true && !!child.restoredAt && !child.isDeleted;
-    const targets = child.isDeleted || explicitRestore ? docIds : activeMatchingDocIds;
+    const includeLifecycle = Boolean(child.isDeleted || explicitRestore);
+    const targets = includeLifecycle ? docIds : activeMatchingDocIds;
     for (const id of targets) {
         const cloudSafePic = (preparedProfilePic.startsWith('data:') && preparedProfilePic.length > 80000) ? '' : preparedProfilePic;
-        const data = envelope({ ...child, profilePic: cloudSafePic, cloudId: id, isDirty: false, lifecycleDirty: false, previousName: '' });
-        // Ordinary edits/creations never clear lifecycle fields in a merge. A
-        // deletion arriving after our snapshot keeps its top-level tombstone.
-        if (!child.isDeleted && !explicitRestore) {
-            for (const field of ['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy']) delete data[field];
-        }
+        const data = buildFirestoreChildEnvelope(
+            { ...child, profilePic: cloudSafePic, cloudId: id },
+            { includeLifecycle }
+        );
         await deadline.run(() => setDoc(doc(firestore, 'Osras', child.syncKey, 'children', id), data, { merge: true }));
     }
     const prevNormName = child.previousName ? normalizeArabicName(child.previousName) : '';
     const currNormName = normalizeArabicName(child.name || String(primaryId));
     const nameChanged = Boolean(prevNormName && currNormName && prevNormName !== currNormName);
-    if (child.isDeleted || explicitRestore) {
+    if (includeLifecycle) {
         const identityRef = doc(firestore, 'Osras', child.syncKey, 'childIdentities', encodeURIComponent(currNormName));
-        await deadline.run(() => setDoc(identityRef, envelope({ ...child, isDirty: false, lifecycleDirty: false, previousName: '' }), { merge: true }));
+        await deadline.run(() => setDoc(identityRef, buildFirestoreChildEnvelope(child, { includeLifecycle: true }), { merge: true }));
     } else if (nameChanged) {
-        // If an old childIdentities document existed under the prior 2-part name, update it with the new 4-part name
-        // so subsequent cloud pulls never re-inject the stale 2-part name.
-        const matchingOldIdentity = cloudChildren.find(c => !c.isDeleted && normalizeArabicName(c.name || '') === prevNormName && sameChild(c, child));
-        if (matchingOldIdentity) {
-            const oldIdentityRef = doc(firestore, 'Osras', child.syncKey, 'childIdentities', encodeURIComponent(prevNormName));
-            const cleanData = envelope({ ...child, isDirty: false, lifecycleDirty: false, previousName: '' });
-            for (const field of ['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy']) delete cleanData[field];
-            await deadline.run(() => setDoc(oldIdentityRef, cleanData, { merge: true })).catch(() => {});
+        // Safely update any existing non-deleted childIdentities docs for this child (by old name or alias)
+        // so subsequent cloud pulls never re-inject the stale 2-part name, without failing the main save.
+        const childAliasSet = new Set(childAliases(child));
+        const staleIdentityDocIds = new Set();
+        for (const c of cloudChildren) {
+            if (c.isDeleted) continue;
+            const cNorm = normalizeArabicName(c.name || '');
+            const aliasMatch = childAliases(c).some(id => childAliasSet.has(id));
+            if (c._sourceCollection === 'childIdentities' && (aliasMatch || cNorm === prevNormName)) {
+                staleIdentityDocIds.add(c._docId || encodeURIComponent(cNorm || prevNormName));
+            } else if (cNorm === prevNormName && aliasMatch) {
+                staleIdentityDocIds.add(encodeURIComponent(prevNormName));
+            }
+        }
+        if (staleIdentityDocIds.size > 0) {
+            const cleanIdentityData = buildFirestoreChildEnvelope(child, { includeLifecycle: false });
+            for (const identityDocId of staleIdentityDocIds) {
+                const oldIdentityRef = doc(firestore, 'Osras', child.syncKey, 'childIdentities', identityDocId);
+                await deadline.run(() => setDoc(oldIdentityRef, cleanIdentityData, { merge: true })).catch(() => {});
+            }
         }
     }
     deadline.check();
@@ -404,18 +484,42 @@ export const syncClass = (key, parentDeadline) => {
     return task;
 };
 
-export const syncWithCloud = async (syncKey) => {
-    if (!syncKey) return { success: false };
+export const syncWithCloud = async (syncKey, options = {}) => {
+    if (!syncKey) return { success: false, error: 'لم يتم تحديد الفصل للمزامنة.' };
     try {
         // If an older background sync for this class is currently in-flight, wait for it to finish
         // and then run a fresh syncClass so any newly saved dirty edits are guaranteed to be pushed.
         if (inFlight.has(syncKey)) {
             await inFlight.get(syncKey).catch(() => {});
         }
-        return await syncClass(syncKey);
+        const res = await syncClass(syncKey);
+        if (!res?.success) {
+            return {
+                success: false,
+                syncKey,
+                skipped: Boolean(res?.skipped),
+                error: res?.error || 'تعذر إتمام المزامنة مع السحابة.'
+            };
+        }
+        if (options?.targetChildId) {
+            const verified = await db.children.get(options.targetChildId);
+            if (!verified || verified.isDirty) {
+                return {
+                    success: false,
+                    syncKey,
+                    error: 'تم الحفظ محلياً لكن لم يتم تأكيد وصول التعديل إلى السحابة.'
+                };
+            }
+        }
+        return res;
     } catch (err) {
         console.warn(`[Sync] Single class sync warning (${syncKey}):`, err?.message || err);
-        return { success: false, syncKey, error: err?.message };
+        return {
+            success: false,
+            syncKey,
+            errorCode: err?.code || '',
+            error: err?.message || 'حدث خطأ أثناء الاتصال بقاعدة البيانات السحابية.'
+        };
     }
 };
 
